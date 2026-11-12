@@ -2047,7 +2047,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         verify_row0.assign(n_seq, -1);
 
         // shared memory and chained heads keep the host rows
-        if (!is_mem_shared && !chain_heads) {
+        // local: the device rows (#31927) slow MTP generation ~17 % from the second request on with a
+        // two-GPU layer split (B60 + 4080), so this fork always keeps the host rows
+        static constexpr bool use_dev_rows = false;
+        if (use_dev_rows && !is_mem_shared && !chain_heads) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
             if (!dev_rows) {
                 llama_set_ctx_state_src(ctx_dft, nullptr);
