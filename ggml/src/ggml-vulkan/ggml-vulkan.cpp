@@ -3500,6 +3500,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
         return is_rdna3_or_4 ? 4u : rows;
     };
+    // Xe2 on the Windows driver: more rows bench faster for q3_k/q4_k/q5_k
+    const bool is_xe2_windows = device->architecture == vk_device_architecture::INTEL_XE2 && device->driver_id == vk::DriverId::eIntelProprietaryWindows;
+    // Xe2 on Mesa (local): 4 rows win for q4_k/q5_k up to 7 columns (B60, Mesa 26: 12-23 % at n = 1-4) and lose at 8;
+    // 2 rows lose for q3_k
+    const bool is_xe2_mesa = device->architecture == vk_device_architecture::INTEL_XE2 && device->driver_id == vk::DriverId::eIntelOpenSourceMESA;
+    auto const &rm_kq_int_n = [&](uint32_t rows_xe2, uint32_t i, uint32_t rows_default) {
+        if (is_xe2_windows || (is_xe2_mesa && rows_xe2 == 4 && i < 7)) {
+            return rows_xe2;
+        }
+        return rows_default;
+    };
     uint32_t rm_iq = 2 * rm_kq;
 
     const bool use_subgroups = device->subgroup_arithmetic;
@@ -3634,7 +3645,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     // Four rows can be slower for these quants on the AMD proprietary driver.
                     const bool use_default_rows = rdna4_amd_prop &&
                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
-                    const uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+                    uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+                    // Xe2 (#32470 + local Mesa gate, see rm_kq_int_n): 2 rows for q3_k, 4 for q4_k/q5_k
+                    if (shader.type == GGML_TYPE_Q3_K) {
+                        rows = rm_kq_int_n(2, i, rows);
+                    } else if (shader.type == GGML_TYPE_Q4_K || shader.type == GGML_TYPE_Q5_K) {
+                        rows = rm_kq_int_n(4, i, rows);
+                    }
 
                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],
                                             shader.name, shader.spv_size, shader.spv_data, "main", mul_mat_vec_num_bindings,
@@ -7859,6 +7876,10 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     case VK_VENDOR_ID_INTEL:
         if (device->architecture == vk_device_architecture::INTEL_XE2) {
             if (src0_type == GGML_TYPE_Q2_0 || src0_type == GGML_TYPE_Q2_K || src0_type == GGML_TYPE_Q3_K || src0_type == GGML_TYPE_Q6_K) {
+                return true;
+            }
+            // with 4 rows (see rm_kq_int_n) q4_k/q5_k MMVQ is faster than fp16 on the Windows driver too
+            if (device->driver_id == vk::DriverId::eIntelProprietaryWindows && (src0_type == GGML_TYPE_Q4_K || src0_type == GGML_TYPE_Q5_K)) {
                 return true;
             }
         }
