@@ -3948,6 +3948,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_back_f32, "rms_norm_back_f32", rms_norm_back_f32_len, rms_norm_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_l2_norm_f32, "l2_norm_f32", l2_norm_f32_len, l2_norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_l2_clip_f32, "l2_clip_f32", l2_clip_f32_len, l2_clip_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
 
     ggml_vk_create_pipeline(device, device->pipeline_cpy_32, "cpy_32", cpy_32_len, cpy_32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_f16, "cpy_f32_f16", cpy_f32_f16_len, cpy_f32_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
@@ -10832,7 +10833,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         return nullptr;
     case GGML_OP_L2_NORM:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            return ctx->device->pipeline_l2_norm_f32;
+            return ctx->fused_l2_clip ? ctx->device->pipeline_l2_clip_f32 : ctx->device->pipeline_l2_norm_f32;
         }
         return nullptr;
     case GGML_OP_UNARY:
@@ -13125,6 +13126,25 @@ void ggml_vk_l2_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     ggml_vk_op_f32<vk_op_unary_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_L2_NORM, std::move(p));
 }
 
+// the fused l2_clip_pattern at node_idx
+static void ggml_vk_l2_clip(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * x     = cgraph->nodes[node_idx]->src[0];
+    const ggml_tensor * scale = cgraph->nodes[node_idx + 3];
+    const ggml_tensor * fill  = cgraph->nodes[node_idx + 4];
+    const ggml_tensor * clamp = cgraph->nodes[node_idx + 6];
+    ggml_tensor       * dst   = cgraph->nodes[node_idx + 7];
+
+    // c/(s*n + b) = (c/s)/(n + b/s)
+    const float s = ggml_get_op_params_f32(scale, 0);
+
+    vk_op_unary_push_constants p = vk_op_unary_push_constants_init(x, dst);
+    p.param1 = ggml_get_op_params_f32(fill, 0) / s;
+    p.param2 = ggml_get_op_params_f32(scale, 1) / s;
+    p.param3 = ggml_get_op_params_f32(clamp, 0);
+    p.param4 = ggml_get_op_params_f32(clamp, 1);
+    ggml_vk_op_f32<vk_op_unary_push_constants>(ctx, subctx, x, nullptr, nullptr, nullptr, dst, GGML_OP_L2_NORM, std::move(p));
+}
+
 void ggml_vk_unary(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_UNARY, vk_op_unary_push_constants_init(src0, dst));
 }
@@ -14586,7 +14606,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_SQR:
-        ggml_vk_sqr(ctx, compute_ctx, src0, node);
+        if (ctx->fused_l2_clip) {
+            ggml_vk_l2_clip(ctx, compute_ctx, cgraph, node_idx);
+        } else {
+            ggml_vk_sqr(ctx, compute_ctx, src0, node);
+        }
 
         break;
     case GGML_OP_SQRT:
@@ -15715,6 +15739,18 @@ static bool ggml_vk_can_fuse_unary_mul_pair(const struct ggml_cgraph * cgraph, i
            ggml_vk_can_fuse_unary_mul(cgraph, node_idx, node_idx + 1);
 }
 
+static bool ggml_vk_can_fuse_l2_clip(const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * sqr   = cgraph->nodes[node_idx];
+    const ggml_tensor * scale = cgraph->nodes[node_idx + 3];
+    const ggml_tensor * clamp = cgraph->nodes[node_idx + 6];
+    const ggml_tensor * mul   = cgraph->nodes[node_idx + 7];
+    const ggml_tensor * x     = sqr->src[0];
+
+    return x->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+           ((mul->src[0] == x && mul->src[1] == clamp) || (mul->src[0] == clamp && mul->src[1] == x)) &&
+           ggml_are_same_shape(x, mul) && ggml_get_op_params_f32(scale, 0) != 0.0f;
+}
+
 static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * scale_in  = cgraph->nodes[node_idx];
     const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 1];
@@ -16626,6 +16662,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_l2_clip = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
@@ -16682,6 +16719,16 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
                 op_srcs_fused_elementwise[2] = true;
+            } else if (ggml_can_fuse_subgraph(cgraph, i, l2_clip_pattern, { i + 7 }) &&
+                       ggml_check_edges(cgraph, i, l2_clip_edges) &&
+                       ggml_vk_can_fuse_l2_clip(cgraph, i)) {
+                ctx->num_additional_fused_ops = l2_clip_pattern.size() - 1;
+                ctx->fused_l2_clip = true;
+                fusion_string = "L2_CLIP";
+                // like rms_norm, one workgroup reduces a whole row before it writes it, so x may alias the output
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[7] = true;
             } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_gate_pattern, { i + 3 }) &&
                        ggml_check_edges(cgraph, i, hc_post_gate_edges) &&
                        ggml_vk_can_fuse_hc_post_gate(cgraph, i)) {
@@ -16868,6 +16915,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+                ctx->fused_l2_clip = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -17134,6 +17182,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(rope_view_set_rows_pattern)) {
             continue;
         }
+        if (match_pattern(l2_clip_pattern, first_unused)) {
+            add_pattern_alloc_deps(l2_clip_pattern, first_unused + (int) l2_clip_pattern.size() - 1);
+            keep_pattern(l2_clip_pattern);
+            continue;
+        }
         if (match_pattern(hc_post_gate_pattern, first_unused)) {
             add_pattern_alloc_deps(hc_post_gate_pattern, first_unused + (int) hc_post_gate_pattern.size() - 1);
             keep_pattern(hc_post_gate_pattern);
@@ -17179,7 +17232,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
-                match_pattern(hc_post_gate_pattern, j)) {
+                match_pattern(hc_post_gate_pattern, j) ||
+                match_pattern(l2_clip_pattern, j)) {
                 continue;
             }
             bool ok = true;

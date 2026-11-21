@@ -5165,6 +5165,48 @@ struct test_loop_ctrl : public test_case {
     }
 };
 
+// x*clamp(c/(sqrt(sum(x^2)) + eps), 0, 1) per row, as inkling2 clips Q, K and R
+struct test_l2_clip_fuse : public test_case {
+    const std::array<int64_t, 4> ne;
+    const bool scaled; // x is multiplied by a per-channel scale first
+    const float threshold;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "L2_CLIP_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, scaled, threshold);
+    }
+
+    test_l2_clip_fuse(std::array<int64_t, 4> ne = {128, 24, 7, 1}, bool scaled = false, float threshold = 8.0f)
+        : ne(ne), scaled(scaled), threshold(threshold) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3]);
+        ggml_set_name(x, "x");
+
+        if (scaled) {
+            ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+            ggml_set_name(scale, "scale");
+            x = ggml_mul(ctx, x, scale);
+        }
+
+        ggml_tensor * norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, x)));
+        norm = ggml_scale_bias(ctx, norm, 1.0f, 1e-6f);
+
+        ggml_tensor * factor = ggml_div(ctx, ggml_fill(ctx, norm, threshold), norm);
+
+        ggml_tensor * out = ggml_mul(ctx, x, ggml_clamp(ctx, factor, 0.0f, 1.0f));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 struct test_snake_fuse : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;   // [T, C, D2, D3]
@@ -12429,6 +12471,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_loop_ctrl(256, 40, 3));
 
+    // thresholds below, near and above the row norms of uniform [-1, 1] data
+    test_cases.emplace_back(new test_l2_clip_fuse({128, 24, 7, 1}, false,   2.0f));
+    test_cases.emplace_back(new test_l2_clip_fuse({128,  8, 7, 2}, true,    3.7f));
+    test_cases.emplace_back(new test_l2_clip_fuse({ 16, 24, 7, 1}, true,  100.0f));
+
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
     test_cases.emplace_back(new test_dsv4_hc_comb(257, 8));
@@ -16291,6 +16338,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {64, 64, 320, 1}));
     test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {9, 9, 1280, 1}));
     test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {3, 1, 1, 65537}, 1));
+
+    // L2 clip of Q per head, one token and one batch of 1024 tokens
+    test_cases.emplace_back(new test_l2_clip_fuse({128, 24,    1, 1}, true, 22.6f));
+    test_cases.emplace_back(new test_l2_clip_fuse({128, 24, 1024, 1}, true, 22.6f));
 
     // SNAKE activation fusion at BigVGAN scale (T=7680 = 24 kHz x 320 ms, C=192)
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32,  {7680, 192, 1, 1}));
