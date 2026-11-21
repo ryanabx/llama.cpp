@@ -1,0 +1,40 @@
+#version 450
+
+// dst = src0^T * src1 for a short K: one thread per output, no reduction across threads
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
+layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+
+layout (push_constant) uniform parameter
+{
+    uint ne00; uint ne01; uint ne12;
+    uint broadcast2; uint broadcast3;
+    uint nb00; uint nb01; uint nb02; uint nb03;
+    uint nb10; uint nb11; uint nb12; uint nb13;
+    uint nb1; uint nb2; uint nb3;
+    uint a_offset; uint b_offset; uint d_offset;
+} p;
+
+void main() {
+    const uint i0 = gl_GlobalInvocationID.x;
+    const uint i1 = gl_GlobalInvocationID.y;
+    const uint i3 = gl_GlobalInvocationID.z / p.ne12;
+    const uint i2 = gl_GlobalInvocationID.z - i3*p.ne12;
+
+    if (i0 >= p.ne01) {
+        return;
+    }
+
+    const uint ia = p.a_offset + i0*p.nb01 + (i2/p.broadcast2)*p.nb02 + (i3/p.broadcast3)*p.nb03;
+    const uint ib = p.b_offset + i1*p.nb11 + i2*p.nb12 + i3*p.nb13;
+
+    float sum = 0.0f;
+    for (uint k = 0; k < p.ne00; ++k) {
+        sum = fma(float(data_a[ia + k*p.nb00]), float(data_b[ib + k*p.nb10]), sum);
+    }
+
+    data_d[p.d_offset + i0 + i1*p.nb1 + i2*p.nb2 + i3*p.nb3] = D_TYPE(sum);
+}
