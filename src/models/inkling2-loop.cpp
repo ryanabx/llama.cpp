@@ -79,7 +79,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     const int end   = m.core_end;
 
     auto * cur = build_inputs();
-    std::vector<ggml_tensor *> blocks;
+    res_blocks blocks;
 
     // DSpark target features are indexed by layer visit, not by cache slot
     int visit = 0;
@@ -91,13 +91,15 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
 
     // every pass starts from the prelude output
     auto * prelude = cur;
-    const auto prelude_blocks = blocks;
+    const res_blocks prelude_blocks = blocks;
     for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
         // the bank of the previous pass: its blocks after the first core block, and its output
-        std::vector<ggml_tensor *> bank;
+        res_blocks bank;
         ggml_tensor * bank_out = nullptr;
         if (pass > 0) {
-            bank.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
+            for (size_t i = prelude_blocks.normed.size() + 1; i < blocks.normed.size(); ++i) {
+                push_block(bank, blocks.normed[i]);
+            }
             bank_out = cur;
             cur = prelude;
             blocks = prelude_blocks;

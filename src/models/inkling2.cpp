@@ -175,13 +175,18 @@ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor *
     return ggml_mul(ctx0, cur, ggml_clamp(ctx0, factor, 0.0f, 1.0f));
 }
 
+void llama_model_inkling2::graph::push_block(res_blocks & blocks, ggml_tensor * block) {
+    blocks.normed.push_back(block);
+    blocks.stack = blocks.stack ? ggml_concat(ctx0, block, blocks.stack, 1) : block;
+}
+
 // attention over the depth: mix the earlier block outputs and cur with learned queries
-ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
-    ggml_tensor * states = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
-    for (ggml_tensor * block : blocks) {
-        states = ggml_concat(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), states, 1);
+ggml_tensor * llama_model_inkling2::graph::mix(const res_blocks & blocks, ggml_tensor * cur, ggml_tensor * query) {
+    // the norm is per row, so the blocks are normed once, when they are pushed
+    ggml_tensor * states = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), 1e-6f);
+    if (blocks.stack) {
+        states = ggml_concat(ctx0, blocks.stack, states, 1);
     }
-    states = ggml_rms_norm(ctx0, states, 1e-6f);
 
     ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
 
@@ -279,7 +284,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     return cur;
 }
 
-ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
+ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tensor * cur, res_blocks & blocks,
         ggml_tensor * messages, const loop_layer * loop) {
     GGML_ASSERT(!messages == !loop);
 
@@ -375,7 +380,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // the first layer of each block starts a new residual stream, the earlier one joins the mixed blocks
     if (ip % hparams.attn_res_block_size == 0) {
-        blocks.push_back(inpSA);
+        push_block(blocks, ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, inpSA, n_embd, 1, n_tokens), 1e-6f));
     } else {
         cur = ggml_add(ctx0, inpSA, cur);
         ggml_build_forward_expand(gf, cur); // right after the conv, so backends can fuse the add into it
@@ -416,7 +421,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     return cur;
 }
 
-void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
+void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const res_blocks & blocks) {
     cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 
@@ -449,7 +454,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     ggml_tensor * cur = build_inputs();
 
-    std::vector<ggml_tensor *> blocks;
+    res_blocks blocks;
     for (int il = 0; il < n_layer; ++il) {
         // DSpark target features: the partial block at the layer input
         res->t_layer_inp[il] = cur;
