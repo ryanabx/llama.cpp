@@ -14679,7 +14679,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_CPY:
     case GGML_OP_CONT:
     case GGML_OP_DUP:
-        ggml_vk_cpy(ctx, compute_ctx, src0, node);
+        if (ctx->fused_cont_mul_mat) {
+            ggml_tensor * mm = cgraph->nodes[node_idx + 1];
+            ggml_vk_mul_mat_small_k(ctx, compute_ctx, src0, mm->src[1], mm);
+        } else {
+            ggml_vk_cpy(ctx, compute_ctx, src0, node);
+        }
 
         break;
     case GGML_OP_SET_ROWS:
@@ -15774,6 +15779,24 @@ static bool ggml_vk_can_fuse_l2_clip(const struct ggml_cgraph * cgraph, int node
            ggml_are_same_shape(x, mul) && ggml_get_op_params_f32(scale, 0) != 0.0f;
 }
 
+// a CONT that only feeds a short-K MUL_MAT as src0: the small-K shader reads the CONT source through its strides
+// (inkling2 mixes its blocks with a transposed stack)
+static bool ggml_vk_can_fuse_cont_mul_mat(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    // not ggml_can_fuse: the shapes differ
+    if (node_idx + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * cont = cgraph->nodes[node_idx];
+    const ggml_tensor * mm   = cgraph->nodes[node_idx + 1];
+    if (cont->op != GGML_OP_CONT || mm->op != GGML_OP_MUL_MAT ||
+        !(cont->flags & GGML_TENSOR_FLAG_COMPUTE) || !(mm->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        !ggml_node_has_n_uses(cgraph, node_idx, 1)) {
+        return false;
+    }
+    return mm->src[0] == cont && mm->src[1] != cont && cont->src[0]->type == cont->type &&
+           ggml_vk_can_use_mul_mat_small_k(ctx, cont->src[0], mm->src[1], mm);
+}
+
 // 0 or 1 (the VIEW of the up half in between) if the ops of situ_pattern start at node_idx, -1 otherwise
 static int ggml_vk_situ_view_offset(const struct ggml_cgraph * cgraph, int node_idx) {
     for (int off = 0; off <= 1; ++off) {
@@ -16741,6 +16764,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_hc_post_gate = false;
         ctx->fused_l2_clip = false;
         ctx->fused_situ = false;
+        ctx->fused_cont_mul_mat = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
@@ -16749,6 +16773,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->num_additional_fused_ops = num_adds - 1;
                 fusion_string = "MULTI_ADD";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
+            } else if (ggml_vk_can_fuse_cont_mul_mat(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_cont_mul_mat = true;
+                fusion_string = "CONT_MUL_MAT";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = false;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
                 ctx->num_additional_fused_ops = 2;
                 fusion_string = "MUL_MAT_ADD_ADD";
@@ -17002,6 +17032,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_l2_clip = false;
                 ctx->fused_situ = false;
+                ctx->fused_cont_mul_mat = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -17282,6 +17313,15 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(rope_view_set_rows_pattern)) {
             continue;
         }
+        // the fused matmul reads the CONT source, so it is kept alive and the two ops stay together
+        auto const &is_cont_mul_mat = [&](int start) -> bool {
+            return match_pattern(cont_mul_mat_pattern, start) && graph->nodes[start + 1]->src[0] == graph->nodes[start];
+        };
+        if (is_cont_mul_mat(first_unused)) {
+            add_pattern_alloc_deps(cont_mul_mat_pattern, first_unused + 1);
+            keep_pattern(cont_mul_mat_pattern);
+            continue;
+        }
         if (match_pattern(l2_clip_pattern, first_unused)) {
             add_pattern_alloc_deps(l2_clip_pattern, first_unused + (int) l2_clip_pattern.size() - 1);
             keep_pattern(l2_clip_pattern);
@@ -17365,6 +17405,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rope_view_set_rows_pattern, j) ||
                 match_pattern(hc_post_gate_pattern, j) ||
                 match_pattern(l2_clip_pattern, j) ||
+                is_cont_mul_mat(j) ||
                 in_situ_pattern(j)) {
                 continue;
             }

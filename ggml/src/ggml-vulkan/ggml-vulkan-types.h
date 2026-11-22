@@ -609,6 +609,8 @@ static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGM
 static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
 // x*clamp(c/(s*sqrt(sum(x^2)) + b), lo, hi) per row: an L2 norm clip (inkling2)
+// a CONT read by a short-K MUL_MAT through its source strides (ggml_vk_can_fuse_cont_mul_mat)
+static constexpr std::initializer_list<ggml_op> cont_mul_mat_pattern { GGML_OP_CONT, GGML_OP_MUL_MAT };
 static constexpr std::initializer_list<ggml_op> l2_clip_pattern { GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL };
 
 static constexpr std::initializer_list<std::array<int, 3>> l2_clip_edges {
@@ -1435,6 +1437,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     bool fused_l2_clip {};
+    bool fused_cont_mul_mat {};
     bool fused_situ {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 

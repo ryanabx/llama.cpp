@@ -5204,6 +5204,40 @@ struct test_l2_clip_fuse : public test_case {
     }
 };
 
+// mul_mat(cont(transpose(states)), scores), as the inkling2 depth mix: a short K, the backend may skip the copy
+struct test_cont_mul_mat_fuse : public test_case {
+    const int64_t n;  // channels
+    const int64_t k;  // blocks
+    const int64_t q;  // queries
+    const int64_t nt; // tokens
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONT_MUL_MAT_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n, k, q, nt);
+    }
+
+    test_cont_mul_mat_fuse(int64_t n = 64, int64_t k = 5, int64_t q = 3, int64_t nt = 7)
+        : n(n), k(k), q(q), nt(nt) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * states = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, k, nt);
+        ggml_tensor * scores = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, q, nt);
+        ggml_set_name(states, "states");
+        ggml_set_name(scores, "scores");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, states)), scores);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb), as built by build_moe_ffn for inkling2
 struct test_situ_fuse : public test_case {
     const std::array<int64_t, 4> ne;
@@ -12532,6 +12566,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_situ_fuse({256, 8, 3, 1}, true,  8.0f, 4.0f));
     test_cases.emplace_back(new test_situ_fuse({256, 8, 3, 1}, false, 8.0f, 4.0f));
     test_cases.emplace_back(new test_situ_fuse({ 97, 5, 2, 2}, true,  0.5f, 3.0f));
+    test_cases.emplace_back(new test_cont_mul_mat_fuse(64, 5, 3, 7));
+    test_cases.emplace_back(new test_cont_mul_mat_fuse(2304, 1, 1, 1));
+    test_cases.emplace_back(new test_cont_mul_mat_fuse(2304, 13, 1, 33));
+    test_cases.emplace_back(new test_cont_mul_mat_fuse(301, 16, 8, 3));
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
@@ -16401,6 +16439,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_l2_clip_fuse({128, 24, 1024, 1}, true, 22.6f));
     test_cases.emplace_back(new test_situ_fuse({1152, 8,    1, 1}, true, 8.0f, 4.0f));
     test_cases.emplace_back(new test_situ_fuse({1152, 8, 1024, 1}, true, 8.0f, 4.0f));
+    test_cases.emplace_back(new test_cont_mul_mat_fuse(2304, 4, 1, 1024));
+    test_cases.emplace_back(new test_cont_mul_mat_fuse(2304, 4, 3, 1024));
 
     // SNAKE activation fusion at BigVGAN scale (T=7680 = 24 kHz x 320 ms, C=192)
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32,  {7680, 192, 1, 1}));
