@@ -4850,9 +4850,6 @@ struct test_unary_scale_fusion : public test_case {
     }
 };
 
-// SNAKE activation fusion: y = x + sin(a*x)^2 * inv_b
-// CUDA backend matches the naive 5-op chain (mul, sin, sqr, mul, add)
-// and dispatches a single fused kernel.
 // the situ activation of the Inkling 2 experts on the halves of a merged gate_up, as build_moe_ffn builds it
 struct test_situ : public test_case {
     const std::array<int64_t, 3> ne; // n_ff, n_expert_used, n_tokens
@@ -5261,6 +5258,9 @@ struct test_situ_fuse : public test_case {
     }
 };
 
+// SNAKE activation fusion: y = x + sin(a*x)^2 * inv_b
+// CUDA backend matches the naive 5-op chain (mul, sin, sqr, mul, add)
+// and dispatches a single fused kernel.
 struct test_snake_fuse : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;   // [T, C, D2, D3]
