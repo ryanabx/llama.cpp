@@ -4,44 +4,63 @@
 #include "types.glsl"
 
 #extension GL_EXT_control_flow_attributes : enable
+
+#ifdef SHORT_ROWS
+// several short rows per workgroup, ROW_THREADS threads each
+#define BLOCK_SIZE 256
+#define ROW_THREADS 32
+#else
 #define BLOCK_SIZE 512
+#define ROW_THREADS BLOCK_SIZE
+#endif
+#define WG_ROWS (BLOCK_SIZE / ROW_THREADS)
 
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 shared FLOAT_TYPE sum[BLOCK_SIZE];
 
 void main() {
-    const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
-    const uint tid = gl_LocalInvocationID.x;
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint lane = tid % ROW_THREADS;
+    const uint row  = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x * WG_ROWS + tid / ROW_THREADS;
 
-    if (row >= p.ne01 * p.ne02 * p.ne03) { return; }
+    // a workgroup of one row can return, the others must reach the barriers
+    const bool valid = row < p.ne01 * p.ne02 * p.ne03;
+#if WG_ROWS == 1
+    if (!valid) { return; }
+#endif
 
     const uint a_base = get_aoffset() + src0_idx(row * p.ne00);
     const uint d_base = get_doffset() + dst_idx(row * p.ne10);
 
     sum[tid] = FLOAT_TYPE(0.0f); // partial sum for thread in warp
 
-    [[unroll]] for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
-        const FLOAT_TYPE xi = FLOAT_TYPE(data_a[a_base + i0*p.nb00]);
-        sum[tid] += xi * xi;
+    if (valid) {
+        [[unroll]] for (uint i0 = lane; i0 < p.ne00; i0 += ROW_THREADS) {
+            const FLOAT_TYPE xi = FLOAT_TYPE(data_a[a_base + i0*p.nb00]);
+            sum[tid] += xi * xi;
+        }
     }
 
     // sum up partial sums and write back result
     barrier();
-    [[unroll]] for (int s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
-        if (tid < s) {
+    [[unroll]] for (int s = ROW_THREADS / 2; s > 0; s >>= 1) {
+        if (lane < s) {
             sum[tid] += sum[tid + s];
         }
         barrier();
     }
 
+    const FLOAT_TYPE ss = sum[tid - lane];
 #ifdef CLIP
-    const FLOAT_TYPE scale = clamp(FLOAT_TYPE(p.param1) / (sqrt(sum[0]) + FLOAT_TYPE(p.param2)), FLOAT_TYPE(p.param3), FLOAT_TYPE(p.param4));
+    const FLOAT_TYPE scale = clamp(FLOAT_TYPE(p.param1) / (sqrt(ss) + FLOAT_TYPE(p.param2)), FLOAT_TYPE(p.param3), FLOAT_TYPE(p.param4));
 #else
-    const FLOAT_TYPE scale = 1.0f / max(sqrt(sum[0]), FLOAT_TYPE(p.param1));
+    const FLOAT_TYPE scale = 1.0f / max(sqrt(ss), FLOAT_TYPE(p.param1));
 #endif
 
-    [[unroll]] for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
-        data_d[d_base + i0*p.nb10] = D_TYPE(scale * FLOAT_TYPE(data_a[a_base + i0*p.nb00]));
+    if (valid) {
+        [[unroll]] for (uint i0 = lane; i0 < p.ne00; i0 += ROW_THREADS) {
+            data_d[d_base + i0*p.nb10] = D_TYPE(scale * FLOAT_TYPE(data_a[a_base + i0*p.nb00]));
+        }
     }
 }
