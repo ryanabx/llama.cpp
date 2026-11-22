@@ -5207,6 +5207,60 @@ struct test_l2_clip_fuse : public test_case {
     }
 };
 
+// situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb), as built by build_moe_ffn for inkling2
+struct test_situ_fuse : public test_case {
+    const std::array<int64_t, 4> ne;
+    const bool merged; // gate and up are views of one [2*ne0, ...] tensor
+    const float beta;
+    const float lb;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SITU_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(ne, merged, beta, lb);
+    }
+
+    test_situ_fuse(std::array<int64_t, 4> ne = {256, 8, 3, 1}, bool merged = true, float beta = 8.0f, float lb = 4.0f)
+        : ne(ne), merged(merged), beta(beta), lb(lb) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        // wide enough that both tanh saturate
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -30.0f, 30.0f);
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gate;
+        ggml_tensor * up;
+        if (merged) {
+            ggml_tensor * gate_up = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2*ne[0], ne[1], ne[2], ne[3]);
+            ggml_set_name(gate_up, "gate_up");
+            gate = ggml_view_3d(ctx, gate_up, ne[0], ne[1], ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+            up   = ggml_view_3d(ctx, gate_up, ne[0], ne[1], ne[2], gate_up->nb[1], gate_up->nb[2], ne[0]*gate_up->nb[0]);
+        } else {
+            gate = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3]);
+            up   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3]);
+            ggml_set_name(gate, "gate");
+            ggml_set_name(up, "up");
+        }
+
+        ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, gate, 1.0f/beta)), beta);
+        act = ggml_mul(ctx, act, ggml_sigmoid(ctx, gate));
+        up = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, up, 1.0f/lb)), lb);
+
+        ggml_tensor * out = ggml_mul(ctx, act, up);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 struct test_snake_fuse : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;   // [T, C, D2, D3]
@@ -12475,6 +12529,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_l2_clip_fuse({128, 24, 7, 1}, false,   2.0f));
     test_cases.emplace_back(new test_l2_clip_fuse({128,  8, 7, 2}, true,    3.7f));
     test_cases.emplace_back(new test_l2_clip_fuse({ 16, 24, 7, 1}, true,  100.0f));
+    test_cases.emplace_back(new test_situ_fuse({256, 8, 3, 1}, true,  8.0f, 4.0f));
+    test_cases.emplace_back(new test_situ_fuse({256, 8, 3, 1}, false, 8.0f, 4.0f));
+    test_cases.emplace_back(new test_situ_fuse({ 97, 5, 2, 2}, true,  0.5f, 3.0f));
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
@@ -16342,6 +16399,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // L2 clip of Q per head, one token and one batch of 1024 tokens
     test_cases.emplace_back(new test_l2_clip_fuse({128, 24,    1, 1}, true, 22.6f));
     test_cases.emplace_back(new test_l2_clip_fuse({128, 24, 1024, 1}, true, 22.6f));
+    test_cases.emplace_back(new test_situ_fuse({1152, 8,    1, 1}, true, 8.0f, 4.0f));
+    test_cases.emplace_back(new test_situ_fuse({1152, 8, 1024, 1}, true, 8.0f, 4.0f));
 
     // SNAKE activation fusion at BigVGAN scale (T=7680 = 24 kHz x 320 ms, C=192)
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32,  {7680, 192, 1, 1}));

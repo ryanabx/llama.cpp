@@ -4192,6 +4192,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     CREATE_GLU(geglu_erf, GEGLU_ERF)
     CREATE_GLU(geglu_quick, GEGLU_QUICK)
 #undef CREATE_GLU
+    ggml_vk_create_pipeline(device, device->pipeline_situ_f32, "situ_f32", situ_f32_len, situ_f32_data, "main", 3, sizeof(vk_op_glu_push_constants), {512, 1, 1}, {}, 1, true);
 
     ggml_vk_create_pipeline(device, device->pipeline_silu_back_f32, "silu_back_f32", silu_back_f32_len, silu_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
@@ -10839,6 +10840,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_UNARY:
         return ggml_vk_float_pipeline(ctx->device->pipeline_unary[ggml_get_unary_op(dst)], src0, dst);
     case GGML_OP_GLU:
+        if (ctx->fused_situ) {
+            return ctx->device->pipeline_situ_f32;
+        }
         return ggml_vk_float_pipeline(ctx->device->pipeline_glu[ggml_get_glu_op(dst)], src0, dst);
     case GGML_OP_SOFT_MAX:
         GGML_ASSERT(!src1 || src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
@@ -13159,13 +13163,9 @@ void ggml_vk_xielu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_UNARY, std::move(p));
 }
 
-void ggml_vk_glu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    const float * op_params_f = (const float *)dst->op_params;
-
-    const bool swapped = (bool)dst->op_params[1];
+static void ggml_vk_glu_op(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                           bool swapped, float alpha, float limit) {
     const bool split = src1 != nullptr;
-    const float alpha = op_params_f[2];
-    const float limit = op_params_f[3];
 
     if (!split) {
         GGML_ASSERT(src0->ne[0] / 2 == dst->ne[0]);
@@ -13205,6 +13205,21 @@ void ggml_vk_glu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_t
             0,
             0, 0, 0, 0, 0, 0,
         });
+}
+
+void ggml_vk_glu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const float * op_params_f = (const float *)dst->op_params;
+    ggml_vk_glu_op(ctx, subctx, src0, src1, dst, (bool)dst->op_params[1], op_params_f[2], op_params_f[3]);
+}
+
+// the fused situ_pattern at node_idx, view_off = 1 if a VIEW sits between the gate and the up half
+static void ggml_vk_situ(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, int view_off) {
+    const ggml_tensor * scale_gate = cgraph->nodes[node_idx];
+    const ggml_tensor * scale_up   = cgraph->nodes[node_idx + 5 + view_off];
+    ggml_tensor       * dst        = cgraph->nodes[node_idx + 8 + view_off];
+
+    ggml_vk_glu_op(ctx, subctx, scale_gate->src[0], scale_up->src[0], dst, false,
+                   ggml_get_op_params_f32(scale_gate, 0), ggml_get_op_params_f32(scale_up, 0));
 }
 
 void ggml_vk_soft_max(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, ggml_tensor * dst) {
@@ -14600,6 +14615,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         if (ctx->fused_hc_post_gate) {
             ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
             ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
+        } else if (ctx->fused_situ) {
+            ggml_vk_situ(ctx, compute_ctx, cgraph, node_idx, ctx->num_additional_fused_ops - (int) situ_pattern.size() + 1);
         } else {
             ggml_vk_scale(ctx, compute_ctx, src0, node);
         }
@@ -15751,6 +15768,60 @@ static bool ggml_vk_can_fuse_l2_clip(const struct ggml_cgraph * cgraph, int node
            ggml_are_same_shape(x, mul) && ggml_get_op_params_f32(scale, 0) != 0.0f;
 }
 
+// 0 or 1 (the VIEW of the up half in between) if the ops of situ_pattern start at node_idx, -1 otherwise
+static int ggml_vk_situ_view_offset(const struct ggml_cgraph * cgraph, int node_idx) {
+    for (int off = 0; off <= 1; ++off) {
+        const std::initializer_list<ggml_op> & pattern = off ? situ_view_pattern : situ_pattern;
+        if (node_idx + (int) pattern.size() > cgraph->n_nodes) {
+            continue;
+        }
+        bool match = true;
+        for (size_t j = 0; j < pattern.size() && match; ++j) {
+            match = cgraph->nodes[node_idx + j]->op == pattern.begin()[j];
+        }
+        if (match) {
+            return off;
+        }
+    }
+    return -1;
+}
+
+static bool ggml_vk_can_fuse_situ(const struct ggml_cgraph * cgraph, int node_idx, int view_off) {
+    int idx[9];
+    for (int k = 0; k < 9; ++k) {
+        idx[k] = node_idx + k + (k >= 5 ? view_off : 0);
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idx, 9, situ_pattern.begin(), &idx[8], 1)) {
+        return false;
+    }
+
+    const ggml_tensor * n[9];
+    for (int k = 0; k < 9; ++k) {
+        n[k] = cgraph->nodes[idx[k]];
+    }
+    const ggml_tensor * gate = n[0]->src[0];
+    const ggml_tensor * up   = n[5]->src[0];
+    const ggml_tensor * dst  = n[8];
+
+    auto uses = [](const ggml_tensor * node, const ggml_tensor * a, const ggml_tensor * b) {
+        return (node->src[0] == a && node->src[1] == b) || (node->src[0] == b && node->src[1] == a);
+    };
+    // the inner and outer scales must undo each other: the shader derives c from d
+    auto inverse = [](const ggml_tensor * inner, const ggml_tensor * outer) {
+        const float d = ggml_get_op_params_f32(inner, 0);
+        return d != 0.0f && ggml_get_op_params_f32(inner, 1) == 0.0f && ggml_get_op_params_f32(outer, 1) == 0.0f &&
+               fabsf(d * ggml_get_op_params_f32(outer, 0) - 1.0f) < 1e-6f;
+    };
+
+    return ggml_get_unary_op(n[1]) == GGML_UNARY_OP_TANH && ggml_get_unary_op(n[3]) == GGML_UNARY_OP_SIGMOID &&
+           ggml_get_unary_op(n[6]) == GGML_UNARY_OP_TANH &&
+           n[1]->src[0] == n[0] && n[2]->src[0] == n[1] && n[3]->src[0] == gate && uses(n[4], n[2], n[3]) &&
+           n[6]->src[0] == n[5] && n[7]->src[0] == n[6] && uses(n[8], n[4], n[7]) &&
+           inverse(n[0], n[2]) && inverse(n[5], n[7]) &&
+           gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+           ggml_are_same_shape(gate, up) && ggml_are_same_shape(gate, dst);
+}
+
 static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * scale_in  = cgraph->nodes[node_idx];
     const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 1];
@@ -16663,6 +16734,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
         ctx->fused_l2_clip = false;
+        ctx->fused_situ = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
@@ -16729,6 +16801,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
                 op_srcs_fused_elementwise[0] = true;
                 op_srcs_fused_elementwise[7] = true;
+            } else if (ggml_vk_situ_view_offset(cgraph, i) >= 0 &&
+                       ggml_vk_can_fuse_situ(cgraph, i, ggml_vk_situ_view_offset(cgraph, i))) {
+                ctx->num_additional_fused_ops = situ_pattern.size() - 1 + ggml_vk_situ_view_offset(cgraph, i);
+                ctx->fused_situ = true;
+                fusion_string = "SITU";
+                // gate and up are views of one tensor at different offsets, so no src may alias the output
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
             } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_gate_pattern, { i + 3 }) &&
                        ggml_check_edges(cgraph, i, hc_post_gate_edges) &&
                        ggml_vk_can_fuse_hc_post_gate(cgraph, i)) {
@@ -16916,6 +16995,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_l2_clip = false;
+                ctx->fused_situ = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -17114,6 +17194,20 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             return false;
         };
 
+        // like ggml_vk_situ_view_offset, but the 9 ops must not be scheduled yet (the VIEW may be)
+        auto const &situ_unused_offset = [&](int start) -> int {
+            const int off = start >= 0 ? ggml_vk_situ_view_offset(graph, start) : -1;
+            if (off < 0) {
+                return -1;
+            }
+            for (int j = 0; j < (int) situ_pattern.size() + off; ++j) {
+                if (used[start + j] && !(off && j == 5)) {
+                    return -1;
+                }
+            }
+            return off;
+        };
+
         auto const &add_pattern_alloc_deps = [&](const std::initializer_list<ggml_op> &pattern, int last_node) {
             // Keep external inputs alive through the fused output.
             std::set<ggml_tensor *> seen;
@@ -17192,6 +17286,27 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             keep_pattern(hc_post_gate_pattern);
             continue;
         }
+        // situ: emit the 9 ops back to back, the VIEW of the up half (if not scheduled yet) goes first
+        if (const int off = situ_unused_offset(first_unused); off >= 0) {
+            const int n = (int) situ_pattern.size() + off;
+            add_pattern_alloc_deps(off ? situ_view_pattern : situ_pattern, first_unused + n - 1);
+            if (off && !used[first_unused + 5]) {
+                new_order.push_back(graph->nodes[first_unused + 5]);
+                used_node_set.insert(graph->nodes[first_unused + 5]);
+                used[first_unused + 5] = true;
+            }
+            for (int j = 0; j < n; ++j) {
+                if (!used[first_unused + j]) {
+                    new_order.push_back(graph->nodes[first_unused + j]);
+                    used_node_set.insert(graph->nodes[first_unused + j]);
+                    used[first_unused + j] = true;
+                }
+            }
+            while (first_unused < graph->n_nodes && used[first_unused]) {
+                first_unused++;
+            }
+            continue;
+        }
 
         // First, grab the next unused node.
         current_set.push_back(first_unused);
@@ -17220,6 +17335,16 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 }
                 return false;
             };
+            // the same for situ: its gate and up branches are independent
+            auto const &in_situ_pattern = [&](int n) -> bool {
+                for (int o = 0; o < (int) situ_view_pattern.size(); ++o) {
+                    const int off = situ_unused_offset(n - o);
+                    if (off >= 0 && o < (int) situ_pattern.size() + off) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             if (match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_EARLY_SOFTMAX_NORM), j) ||
                 match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SIGMOID_NORM_BIAS), j) ||
                 match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS), j) ||
@@ -17233,7 +17358,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
                 match_pattern(hc_post_gate_pattern, j) ||
-                match_pattern(l2_clip_pattern, j)) {
+                match_pattern(l2_clip_pattern, j) ||
+                in_situ_pattern(j)) {
                 continue;
             }
             bool ok = true;

@@ -621,6 +621,13 @@ static constexpr std::initializer_list<std::array<int, 3>> l2_clip_edges {
     { 6, 0, 5 }, // clamp->src[0]    == div
 };
 
+// situ(gate, up) = c1*tanh(gate*d1)*sigmoid(gate) * c2*tanh(up*d2), c = 1/d (inkling2 MoE). gate and up are views
+// of one merged gate_up, so before the graph is optimized there can be a VIEW between the gate and the up half.
+static constexpr std::initializer_list<ggml_op> situ_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
+                                                                GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL };
+static constexpr std::initializer_list<ggml_op> situ_view_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_VIEW,
+                                                                     GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL };
+
 static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 1, 0, 0 }, // sigmoid->src[0] == scale
     { 2, 0, 1 }, // scale->src[0]   == sigmoid
@@ -976,6 +983,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
     vk_pipeline pipeline_l2_clip_f32;
+    vk_pipeline pipeline_situ_f32;
 
     // [src/dst 0=fp32,1=fp16,2=bf16]
     vk_pipeline pipeline_unary[GGML_UNARY_OP_COUNT][3];
@@ -1425,6 +1433,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     bool fused_l2_clip {};
+    bool fused_situ {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
