@@ -198,6 +198,8 @@ ggml_tensor * llama_model_inkling2::graph::mix(const res_blocks & blocks, ggml_t
         scores = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, scores, n_blocks, n_tokens, n_query), 0, 2, 1, 3));
     }
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+    // before the transposed states, so that a backend can read them in the matmul instead of copying them
+    ggml_build_forward_expand(gf, scores);
 
     return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
 }
