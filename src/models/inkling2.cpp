@@ -188,9 +188,15 @@ ggml_tensor * llama_model_inkling2::graph::mix(const res_blocks & blocks, ggml_t
         states = ggml_concat(ctx0, blocks.stack, states, 1);
     }
 
-    ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
-
-    ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+    // the queries are the same for all tokens: one mat-vec over all blocks and tokens, [n_blocks*n_tokens, n_query]
+    const int64_t n_blocks = states->ne[1];
+    const int64_t n_query  = query->ne[1];
+    ggml_tensor * scores = ggml_mul_mat(ctx0, ggml_reshape_2d(ctx0, states, n_embd, n_blocks*n_tokens), query);
+    if (n_query == 1) {
+        scores = ggml_reshape_3d(ctx0, scores, n_blocks, 1, n_tokens);
+    } else {
+        scores = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, scores, n_blocks, n_tokens, n_query), 0, 2, 1, 3));
+    }
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
     return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
