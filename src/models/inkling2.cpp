@@ -370,16 +370,30 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
-        // one GEMM over all heads and tokens: with Rcur as a batch the weight is broadcast to n_tokens small GEMMs
-        if (!ggml_is_contiguous(Rcur)) {
+        // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+        // the padding bin is out of range, its bias is zero
+        ggml_tensor * rel_bias = ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
+        sinks = ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens);
+        // for a batch, -t is added by the GEMM below, as two extra K rows, so that the table is written once
+        // t is split into its F16 rounding and the rest: a backend may convert the GEMM inputs to F16
+        const bool sink_in_gemm = n_tokens >= 32;
+        if (sink_in_gemm) {
+            ggml_tensor * hi = ggml_cast(ctx0, ggml_cast(ctx0, sinks, GGML_TYPE_F16), GGML_TYPE_F32);
+            ggml_tensor * lo = ggml_sub(ctx0, sinks, hi);
+            rel_bias = ggml_concat(ctx0, rel_bias, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 2, rel_bias->ne[1]), -1.0f), 0);
+            Rcur = ggml_concat(ctx0, Rcur, ggml_concat(ctx0, hi, lo, 0), 0);
+        } else if (!ggml_is_contiguous(Rcur)) {
             Rcur = ggml_cont(ctx0, Rcur);
         }
-        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0),
-                ggml_reshape_2d(ctx0, Rcur, hparams.n_relative, n_head*n_tokens));
+
+        // one GEMM over all heads and tokens: with Rcur as a batch the weight is broadcast to n_tokens small GEMMs
+        ggml_tensor * bias = ggml_mul_mat(ctx0, rel_bias, ggml_reshape_2d(ctx0, Rcur, Rcur->ne[0], n_head*n_tokens));
+        ggml_prec_set_acc(bias, GGML_PREC_F32);
         bias = ggml_reshape_3d(ctx0, bias, bias->ne[0], n_head, n_tokens);
 
-        // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        if (!sink_in_gemm) {
+            bias = ggml_sub(ctx0, bias, sinks);
+        }
 
         sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
 
