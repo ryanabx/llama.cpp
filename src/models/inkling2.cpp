@@ -370,7 +370,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
-        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+        // one GEMM over all heads and tokens: with Rcur as a batch the weight is broadcast to n_tokens small GEMMs
+        if (!ggml_is_contiguous(Rcur)) {
+            Rcur = ggml_cont(ctx0, Rcur);
+        }
+        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0),
+                ggml_reshape_2d(ctx0, Rcur, hparams.n_relative, n_head*n_tokens));
+        bias = ggml_reshape_3d(ctx0, bias, bias->ne[0], n_head, n_tokens);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
