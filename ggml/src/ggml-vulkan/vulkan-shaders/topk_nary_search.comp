@@ -29,6 +29,7 @@ layout (push_constant) uniform parameter {
     uint nrows;
     uint first_pass;
     uint last_pass;
+    uint a_offset;
 } p;
 
 // pairs of (gid, value)
@@ -62,7 +63,7 @@ void topk(const uint row) {
             const uint row_offset = row * p.ncols_input;
             // NaN ranks lowest, like -inf, so that every value has a place in
             // the ordering the search below counts
-            float a = float(data_a[row_offset + gl_GlobalInvocationID.x]);
+            float a = float(data_a[p.a_offset + row_offset + gl_GlobalInvocationID.x]);
             if (isnan(a)) {
                 a = uintBitsToFloat(0xFF800000);
             }
