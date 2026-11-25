@@ -3950,6 +3950,33 @@ struct test_falcon : public test_llm {
 #pragma optimize("", off)
 #endif
 
+// top_k over a row view of a larger tensor: with an odd row length the view starts at an
+// offset that is not aligned for a storage buffer (DSpark draws reuse such views in place)
+struct test_top_k_view : public test_top_k {
+    test_top_k_view(std::array<int64_t, 4> ne, int k)
+        : test_top_k(GGML_TYPE_F32, ne, k, false) {}
+
+    std::string vars() override {
+        return test_top_k::vars() + ",view=1";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type, ne[0], ne[1] + 1);
+        ggml_set_name(a, "a");
+        input = a;
+
+        ggml_tensor * v = ggml_view_2d(ctx, a, ne[0], ne[1], a->nb[1], a->nb[1]);
+        ggml_set_name(v, "v");
+
+        ggml_tensor * out = ggml_top_k(ctx, v, k);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // unary ops
@@ -4709,6 +4736,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    for (int k : {64, 4096}) {
+        test_cases.emplace_back(new test_top_k_view({1025,   3, 1, 1}, std::min(k, 1025)));
+        test_cases.emplace_back(new test_top_k_view({200058, 2, 1, 1}, k));
+    }
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {

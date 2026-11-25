@@ -720,6 +720,7 @@ struct vk_op_topk_push_constants {
     uint32_t nrows;
     uint32_t first_pass;
     uint32_t last_pass;
+    uint32_t a_offset; // first pass: misaligned element offset of src0 in its descriptor
 };
 
 struct vk_op_topk_radix_push_constants {
@@ -729,6 +730,7 @@ struct vk_op_topk_radix_push_constants {
     uint32_t n_tps;    // QSA only
     uint32_t n_blocks; // QSA only
     uint32_t n_stream; // QSA only
+    uint32_t a_offset; // misaligned element offset of src0 in its descriptor
 };
 
 struct vk_op_im2col_push_constants {
