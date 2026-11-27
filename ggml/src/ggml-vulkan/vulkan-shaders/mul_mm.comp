@@ -131,6 +131,8 @@ layout (binding = 3) writeonly buffer S {D_TYPE data_s[];};
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+// per-expert weight scale, multiplied in at the store when ws_mode != 0
+layout (binding = 5) readonly buffer WS {float data_ws[];};
 #endif
 
 layout (push_constant) uniform parameter
@@ -153,6 +155,7 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint ws_mode;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -235,6 +238,7 @@ void main() {
         return;
     }
     const uint expert_idx = data_row_map[1 + 2 * tile_idx];
+    const float expert_scale = p.ws_mode != 0 ? data_ws[expert_idx] : 1.0;
     const uint row_begin = tile_idx * BN;
     _ne1 = data_row_map[2 + 2 * tile_idx];
     const uint ic = 0;
@@ -525,7 +529,7 @@ void main() {
                 const u16vec2 row_idx = row_ids[row_i - ic * BN];
 
                 if (dr + cm_row * TM + store_r < p.M) {
-                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(expert_scale * float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]));
                 }
             }
             barrier();
@@ -591,10 +595,10 @@ void main() {
                     const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
 #ifdef MUL_MAT_ID
                     if (dr_warp + 2 * cr < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = D_TYPE(expert_scale * float(sums[sums_idx].x));
                     }
                     if (dr_warp + 2 * cr + 1 < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(expert_scale * float(sums[sums_idx].y));
                     }
 #else
                     if (stream_k) {

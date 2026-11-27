@@ -116,6 +116,7 @@ struct vk_mat_mat_id_push_constants {
     uint32_t nei0; uint32_t nei1; uint32_t nbi1; uint32_t ne11;
     uint32_t n_experts;
     uint32_t row_ids_offset;
+    uint32_t ws_mode; // 1: multiply by the per-expert weight scale (binding 5) at the store
 };
 
 struct vk_mat_vec_id_push_constants {
