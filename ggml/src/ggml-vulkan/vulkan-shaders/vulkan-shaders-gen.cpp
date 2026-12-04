@@ -707,10 +707,12 @@ void process_shaders() {
     string_to_spv("fa_decode_ph1_q4_0", "flash_attn_decode_phase_1.comp", {{"KV_Q4_0", "1"}}, true, true, false, false);
     string_to_spv("fa_decode_ph2_q4_0", "flash_attn_decode_phase_2.comp", {{"KV_Q4_0", "1"}}, true, true, false, false);
     string_to_spv("fa_prefill", "flash_attn_prefill.comp", {}, true, true, false, false);
+    string_to_spv("lightning_indexer", "lightning_indexer_cm.comp", {}, true, true, false, false);
 
     string_to_spv("fa_sparse_compact", "flash_attn_sparse_compact.comp", {});
     string_to_spv("fa_sparse_compact_subgroup", "flash_attn_sparse_compact.comp", {{"USE_SUBGROUPS", "1"}});
     string_to_spv("fa_kv_rows_copy", "flash_attn_kv_rows_copy.comp", {});
+    string_to_spv("fa_rows_q8", "flash_attn_rows_q8.comp", {});
 
     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});
     string_to_spv("quantize_q8_1_subgroup", "quantize_q8_1.comp", {{"USE_SUBGROUPS", "1"}});
@@ -911,6 +913,7 @@ void process_shaders() {
             li_dict.insert({{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV4", "vec4"}});
         }
         string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict, fp16);
+        string_to_spv("lightning_indexer_f32_wide", "lightning_indexer.comp", merge_maps(li_dict, {{"BT", "32"}}), fp16);
     }
 
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));

@@ -1,0 +1,300 @@
+#version 450
+
+// Flash attention over K/V row lists with one query token per slice and 8 query heads per K/V head
+// (the Qwen4 QSA attention: each token attends to its own ~2304 selected cells of a q8_0 cache).
+// One workgroup handles one (K/V head, slice) pair and reads each listed K and V row once.
+//
+// S: 256 invocations = 32 rows x 8 q8_0 blocks; each lane computes the partial dots of one block of a row with
+//    the 8 queries, then a shuffle transpose-reduce over the 8 lanes of the row leaves the score of head e in
+//    lane e (CHUNK/32 rows per lane, independent loads).
+// softmax: 8 heads x 32 lanes, online softmax in f32, reduced over the 32 lanes of a head.
+// PV: 256 invocations = 4 row groups x 64 column quads; each accumulates 8 heads x 4 columns over its
+//     CHUNK/4 rows of the chunk. The 4 row groups are summed at the end through the Q buffer.
+//
+// q8_0 blocks are 34 bytes, so K/V are read as 32-bit words: a head row (8 blocks, 272 bytes) starts 4-byte
+// aligned (checked by the host), even blocks start aligned and odd blocks at +2.
+// Shared memory is kept small (~13 KB) for occupancy: with a 24 KB end-of-kernel buffer the B60 was 1.7x slower.
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define D        256          // head size of K and V
+#define HQ       8            // query heads per K/V head
+#define CHUNK    128          // rows per iteration
+#define LANES    32           // lanes per head in the S step
+#define SUB      (CHUNK / LANES)
+#define WG       256
+#define NEG_INF  uintBitsToFloat(0xFF800000u)
+
+layout(constant_id = 0) const uint SG = 32;  // subgroup size (16 or 32)
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 1) readonly buffer KBuf { uint k32[]; };
+layout(binding = 2) readonly buffer VBuf { uint v32[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) readonly buffer RBuf { int rows[]; };
+layout(binding = 5) writeonly buffer DBuf { float dst[]; };
+
+layout(push_constant) uniform parameter {
+    uint n_rows;     // list length per slice
+    uint n_cells;    // rows of the K/V cache, larger rows are skipped
+    uint q_nb2;      // q head stride (floats)
+    uint q_nb3;      // q slice stride (floats)
+    uint k_nb1;      // K cell stride (uint32)
+    uint k_nb2;      // K head stride (uint32)
+    uint v_nb1;
+    uint v_nb2;
+    uint m_nb3;      // mask slice stride (f16 elements)
+    uint m_ne3;      // mask slices (broadcast)
+    uint r_nb1;      // row list slice stride (ints)
+    uint d_nb1;      // dst head stride (floats)
+    uint d_nb3;      // dst slice stride (floats)
+    float scale;
+} p;
+
+// queries; the 8 lanes of a row read 8 different blocks, so each block is padded by one vec4
+#define QS 72
+shared vec4  q_sh[HQ * QS];
+uint qi(const uint h, const uint c4) { return h * QS + (c4 / 8) * 9 + c4 % 8; }
+shared float p_sh[HQ][CHUNK];
+shared int   row_sh[CHUNK];
+shared float red_sh[2][WG / 16];
+shared float alpha_sh[HQ];
+shared float l_sh[HQ];
+
+vec4 i8x4(const uint w) {
+    const int x = int(w);
+    return vec4(bitfieldExtract(x, 0, 8), bitfieldExtract(x, 8, 8), bitfieldExtract(x, 16, 8), bitfieldExtract(x, 24, 8));
+}
+
+float f16_lo(const uint w) { return unpackHalf2x16(w).x; }
+float f16_hi(const uint w) { return unpackHalf2x16(w).y; }
+
+// reduce over the LANES lanes of a head: subgroup op, then across subgroups through shared memory
+float head_max(float x, const uint h, const uint slot) {
+    x = subgroupMax(x);
+    if (SG >= LANES) {
+        return x;
+    }
+    if (gl_SubgroupInvocationID == 0) {
+        red_sh[slot][gl_SubgroupID] = x;
+    }
+    barrier();
+    float r = NEG_INF;
+    [[unroll]] for (uint i = 0; i < LANES / SG; ++i) {
+        r = max(r, red_sh[slot][h * (LANES / SG) + i]);
+    }
+    return r;
+}
+
+float head_sum(float x, const uint h, const uint slot) {
+    x = subgroupAdd(x);
+    if (SG >= LANES) {
+        return x;
+    }
+    if (gl_SubgroupInvocationID == 0) {
+        red_sh[slot][gl_SubgroupID] = x;
+    }
+    barrier();
+    float r = 0.0;
+    [[unroll]] for (uint i = 0; i < LANES / SG; ++i) {
+        r += red_sh[slot][h * (LANES / SG) + i];
+    }
+    return r;
+}
+
+// lane e (0..7) of the 8 lanes of a row gets the sum over the lanes of part[e]
+float reduce8(const float part[HQ], const uint e) {
+    const bool b4 = (e & 4) != 0;
+    float r4[4];
+    [[unroll]] for (uint h = 0; h < 4; ++h) {
+        const float send = b4 ? part[h] : part[h + 4];
+        const float keep = b4 ? part[h + 4] : part[h];
+        r4[h] = keep + subgroupShuffleXor(send, 4);
+    }
+    const bool b2 = (e & 2) != 0;
+    float r2[2];
+    [[unroll]] for (uint h = 0; h < 2; ++h) {
+        const float send = b2 ? r4[h] : r4[h + 2];
+        const float keep = b2 ? r4[h + 2] : r4[h];
+        r2[h] = keep + subgroupShuffleXor(send, 2);
+    }
+    const bool b1 = (e & 1) != 0;
+    const float send = b1 ? r2[0] : r2[1];
+    const float keep = b1 ? r2[1] : r2[0];
+    return keep + subgroupShuffleXor(send, 1);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint kh  = gl_WorkGroupID.x;   // K/V head
+    const uint s   = gl_WorkGroupID.y;   // slice
+
+    // stage the 8 queries, scaled
+    for (uint i = tid; i < HQ * D / 4; i += WG) {
+        const uint h  = i / (D / 4);
+        const uint c4 = i % (D / 4);
+        const uint qo = (kh * HQ + h) * p.q_nb2 + s * p.q_nb3 + c4 * 4;
+        q_sh[qi(h, c4)] = vec4(q[qo], q[qo + 1], q[qo + 2], q[qo + 3]) * p.scale;
+    }
+
+    const uint sh = tid / LANES;   // S/softmax head
+    const uint sl = tid % LANES;   // S/softmax lane
+    float m = NEG_INF;
+    float l = 0.0;
+
+    const uint pv_g  = tid / (D / 4);
+    const uint pv_c4 = tid % (D / 4);
+    vec4 acc[HQ];
+    [[unroll]] for (uint h = 0; h < HQ; ++h) {
+        acc[h] = vec4(0.0);
+    }
+
+    const uint r_base = s * p.r_nb1;
+    const uint m_base = (s % p.m_ne3) * p.m_nb3;
+    const uint k_head = kh * p.k_nb2;
+    const uint v_head = kh * p.v_nb2;
+
+    // PV: this lane's 4 columns sit in block pv_c4/8 at byte 34*b + 2 + 4*(pv_c4%8) of the head row
+    const uint v_blk   = pv_c4 / 8;
+    const uint v_scale = (34 * v_blk) / 4;             // word of the scale
+    const bool v_s_hi  = ((34 * v_blk) % 4) != 0;      // the scale is the upper half
+    const uint v_qbyte = 34 * v_blk + 2 + 4 * (pv_c4 % 8);
+    const uint v_qw    = v_qbyte / 4;
+    const bool v_q_odd = (v_qbyte % 4) != 0;           // straddles two words
+
+    barrier();
+
+    for (uint c0 = 0; c0 < p.n_rows; c0 += CHUNK) {
+        // ---- S = Q K^T + mask, online softmax ----
+        float sv[SUB];
+        // 32 rows x 8 blocks per pass: each lane takes one block of SUB rows for all 8 heads
+        {
+            const uint b_row = tid / 8;
+            const uint b_blk = tid % 8;
+            const uint w_off = (34 * b_blk) / 4;
+            const bool odd   = (b_blk & 1) != 0;   // the block starts at byte 2 of its first word
+            [[unroll]] for (uint u = 0; u < SUB; ++u) {
+                const uint r = b_row + 32 * u;
+                const uint i = c0 + r;
+                int row = i < p.n_rows ? rows[r_base + i] : -1;
+                if (row >= 0 && uint(row) >= p.n_cells) {
+                    row = -1;
+                }
+                if (b_blk == 0) {
+                    row_sh[r] = row;
+                }
+                float part[HQ];
+                [[unroll]] for (uint h = 0; h < HQ; ++h) {
+                    part[h] = 0.0;
+                }
+                if (row >= 0) {
+                    const uint base = uint(row) * p.k_nb1 + k_head + w_off;
+                    uint w[9];
+                    [[unroll]] for (uint j = 0; j < 9; ++j) {
+                        w[j] = k32[base + j];
+                    }
+                    const float d = odd ? f16_hi(w[0]) : f16_lo(w[0]);
+                    [[unroll]] for (uint j = 0; j < 8; ++j) {
+                        const uint qw = odd ? w[j + 1] : (w[j] >> 16) | (w[j + 1] << 16);
+                        const vec4 kv = i8x4(qw);
+                        [[unroll]] for (uint h = 0; h < HQ; ++h) {
+                            part[h] += dot(kv, q_sh[qi(h, b_blk * 8 + j)]);
+                        }
+                    }
+                    [[unroll]] for (uint h = 0; h < HQ; ++h) {
+                        part[h] *= d;
+                    }
+                }
+                const float sc = reduce8(part, b_blk);
+                p_sh[b_blk][r] = row >= 0 ? sc + float(mask[m_base + i]) : NEG_INF;
+            }
+        }
+        barrier();
+        [[unroll]] for (uint u = 0; u < SUB; ++u) {
+            sv[u] = p_sh[sh][sl + LANES * u];
+        }
+
+        float cmax = NEG_INF;
+        [[unroll]] for (uint u = 0; u < SUB; ++u) {
+            cmax = max(cmax, sv[u]);
+        }
+        const float m_new = max(m, head_max(cmax, sh, 0));
+        float psum = 0.0;
+        [[unroll]] for (uint u = 0; u < SUB; ++u) {
+            const float pv = m_new == NEG_INF ? 0.0 : exp(sv[u] - m_new);
+            p_sh[sh][sl + LANES * u] = pv;
+            psum += pv;
+        }
+        const float alpha = m_new == NEG_INF ? 1.0 : exp(m - m_new);
+        l = l * alpha + head_sum(psum, sh, 1);
+        m = m_new;
+        if (sl == 0) {
+            alpha_sh[sh] = alpha;
+        }
+        barrier();
+
+        // ---- O += P V ----
+        [[unroll]] for (uint h = 0; h < HQ; ++h) {
+            acc[h] *= alpha_sh[h];
+        }
+        [[unroll]] for (uint r8 = 0; r8 < CHUNK / 4; r8 += 8) {
+            vec4 vv[8];
+            [[unroll]] for (uint rr = 0; rr < 8; ++rr) {
+                const int row = row_sh[pv_g * (CHUNK / 4) + r8 + rr];
+                vv[rr] = vec4(0.0);
+                if (row >= 0) {
+                    const uint base = uint(row) * p.v_nb1 + v_head;
+                    const uint ws = v32[base + v_scale];
+                    const uint w0 = v32[base + v_qw];
+                    const uint qw = v_q_odd ? (w0 >> 16) | (v32[base + v_qw + 1] << 16) : w0;
+                    vv[rr] = i8x4(qw) * (v_s_hi ? f16_hi(ws) : f16_lo(ws));
+                }
+            }
+            [[unroll]] for (uint rr = 0; rr < 8; ++rr) {
+                const uint r = pv_g * (CHUNK / 4) + r8 + rr;
+                [[unroll]] for (uint h = 0; h < HQ; ++h) {
+                    acc[h] += p_sh[h][r] * vv[rr];
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (sl == 0) {
+        l_sh[sh] = l;
+    }
+    // sum the 4 row groups into group 0 through q_sh, which the S step no longer needs
+    [[unroll]] for (uint g = 1; g < 4; ++g) {
+        barrier();
+        if (pv_g == g) {
+            [[unroll]] for (uint h = 0; h < HQ; ++h) {
+                q_sh[h * QS + pv_c4] = acc[h];
+            }
+        }
+        barrier();
+        if (pv_g == 0) {
+            [[unroll]] for (uint h = 0; h < HQ; ++h) {
+                acc[h] += q_sh[h * QS + pv_c4];
+            }
+        }
+    }
+
+    if (pv_g == 0) {
+        [[unroll]] for (uint h = 0; h < HQ; ++h) {
+            const float lh = l_sh[h];
+            const vec4 o = lh > 0.0 ? acc[h] / lh : vec4(0.0);
+            const uint dofs = (kh * HQ + h) * p.d_nb1 + s * p.d_nb3 + pv_c4 * 4;
+            dst[dofs + 0] = o.x;
+            dst[dofs + 1] = o.y;
+            dst[dofs + 2] = o.z;
+            dst[dofs + 3] = o.w;
+        }
+    }
+}
