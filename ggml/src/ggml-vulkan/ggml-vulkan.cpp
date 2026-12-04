@@ -13553,7 +13553,13 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
 
     // tournament path is faster where it fits; use radix-select only past its k limit
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    // radix-select makes one pass over a row; the tournament halves the candidates per pass, which for a large k
+    // takes several passes with a sync each. From k = 64, radix-select is faster at any row count on an RTX 4080
+    // and an Arc Pro B60 (top 512 of 16576 in 512 rows: 1603 vs 162 us and 19.3 vs 1.6 ms).
+    // GGML_VK_TOPK_RADIX_MIN_K overrides the threshold.
+    static const uint32_t radix_min_k = getenv("GGML_VK_TOPK_RADIX_MIN_K") ? (uint32_t) atoi(getenv("GGML_VK_TOPK_RADIX_MIN_K")) : 64;
+    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr ||
+        (k >= radix_min_k && ctx->device->pipeline_topk_radix_f32 != nullptr)) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 

@@ -16815,6 +16815,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048, true));
         }
     }
+    // Qwen4 QSA prefill: top 512 pools of 4 cells for each token of a 512-token ubatch, 8K to 256K cells
+    for (auto cols : {2048, 8192, 16576, 32768, 65536}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 512, 1, 1}, 512));
+    }
+    // tournament vs radix-select crossover in k and rows
+    for (auto k : {64, 128, 256, 512}) {
+        for (auto nrows : {1, 4, 32, 512}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {16576, nrows, 1, 2}, k));
+        }
+    }
     for (int n_tps : {1, 16, 64}) {
         test_cases.emplace_back(new test_topk_qsa(516, 33024, n_tps, 1, 2051, true));
         test_cases.emplace_back(new test_topk_qsa(2064, 132096, n_tps, 1, 2051, true));
