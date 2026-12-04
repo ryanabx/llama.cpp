@@ -20,7 +20,9 @@ layout(constant_id = 1) const uint FaBlockBytesK = 4;
 #define HEAD_SIZE 128
 #define WG_SIZE   256
 #define BK        64
-#define BT        8
+#ifndef BT
+#define BT        8         // tokens per workgroup; the prefill variant uses more, so a key tile serves more tokens
+#endif
 #define TS        (WG_SIZE / BK)
 #define TPI       (BT / TS)
 

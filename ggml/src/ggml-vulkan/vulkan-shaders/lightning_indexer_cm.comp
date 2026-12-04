@@ -1,0 +1,141 @@
+#version 450
+
+// Lightning indexer on cooperative matrices (prefill): dst[k, t] = sum_h w[h, t] * relu(q[t, h] . key[k]) + mask[k, t]
+// One workgroup scores BK keys x BT tokens. Per head, S = K Q^T runs as TM x TN x TK matrix tiles from f16
+// copies in shared memory, S goes to shared memory, and each invocation adds w * relu(S) for its elements.
+// Head size 128, K in f32 or f16.
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+
+#define HEAD_SIZE 128
+#define WG_SIZE   256
+#define BK        64
+#define BT        32
+#define KPAD4     (HEAD_SIZE / 4 + 2)  // f16vec4 row stride of the K and Q tiles
+#define EPI       (BK * BT / WG_SIZE)
+
+layout(constant_id = 0) const uint K_F16 = 0;   // 1: K is f16, 0: f32
+layout(constant_id = 1) const uint TM = 16;
+layout(constant_id = 2) const uint TN = 16;
+layout(constant_id = 3) const uint TK = 16;
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 1) readonly buffer KBufF32 { float k_f32[]; };
+layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;   // bytes
+    uint k_nb3;   // bytes
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+shared f16vec4 k_sh[BK * KPAD4];
+shared f16vec4 q_sh[BT * KPAD4];
+shared float     s_sh[BK * BT];
+shared float     w_sh[BT];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ik0 = gl_WorkGroupID.x * BK;
+    const uint t0  = gl_WorkGroupID.y * BT;
+    const uint s   = gl_WorkGroupID.z;
+
+    // stage the key tile as f16, rows past n_kv are zero
+    const uint k_elem = K_F16 != 0 ? 2 : 4;
+    [[unroll]] for (uint i = tid; i < BK * HEAD_SIZE / 4; i += WG_SIZE) {
+        const uint r  = i / (HEAD_SIZE / 4);
+        const uint c4 = i % (HEAD_SIZE / 4);
+        vec4 v = vec4(0.0);
+        if (ik0 + r < n_kv) {
+            const uint e = ((ik0 + r) * k_nb2 + s * k_nb3) / k_elem + c4 * 4;
+            if (K_F16 != 0) {
+                v = vec4(k_f16[e], k_f16[e + 1], k_f16[e + 2], k_f16[e + 3]);
+            } else {
+                v = vec4(k_f32[e], k_f32[e + 1], k_f32[e + 2], k_f32[e + 3]);
+            }
+        }
+        k_sh[r * KPAD4 + c4] = f16vec4(v);
+    }
+
+    float score[EPI];
+    [[unroll]] for (uint j = 0; j < EPI; ++j) {
+        score[j] = 0.0;
+    }
+
+    const uint n_tiles_m = BK / TM;
+    const uint n_tiles   = n_tiles_m * (BT / TN);
+
+    for (uint h = 0; h < n_heads; ++h) {
+        // the previous head's S is consumed, and on the first pass the key tile is complete
+        barrier();
+
+        [[unroll]] for (uint i = tid; i < BT * HEAD_SIZE / 4; i += WG_SIZE) {
+            const uint r  = i / (HEAD_SIZE / 4);
+            const uint c4 = i % (HEAD_SIZE / 4);
+            const uint t  = t0 + r;
+            vec4 v = vec4(0.0);
+            if (t < n_tokens) {
+                const uint qo = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4;
+                v = vec4(q[qo], q[qo + 1], q[qo + 2], q[qo + 3]);
+            }
+            q_sh[r * KPAD4 + c4] = f16vec4(v);
+        }
+        if (tid < BT) {
+            const uint t = t0 + tid;
+            w_sh[tid] = t < n_tokens ? weights[h + t * w_nb1 + s * w_nb3] : 0.0;
+        }
+        barrier();
+
+        for (uint ti = gl_SubgroupID; ti < n_tiles; ti += gl_NumSubgroups) {
+            const uint tm = ti % n_tiles_m;
+            const uint tn = ti / n_tiles_m;
+            coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0);
+            [[unroll]] for (uint kk = 0; kk < HEAD_SIZE; kk += TK) {
+                coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> ma;
+                coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> mb;
+                coopMatLoad(ma, k_sh, tm * TM * KPAD4 + kk / 4, KPAD4, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb, q_sh, tn * TN * KPAD4 + kk / 4, KPAD4, gl_CooperativeMatrixLayoutColumnMajor);
+                acc = coopMatMulAdd(ma, mb, acc);
+            }
+            coopMatStore(acc, s_sh, tm * TM * BT + tn * TN, BT, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+
+        [[unroll]] for (uint j = 0; j < EPI; ++j) {
+            const uint e = tid + j * WG_SIZE;
+            score[j] += max(s_sh[e], 0.0) * w_sh[e % BT];
+        }
+    }
+
+    [[unroll]] for (uint j = 0; j < EPI; ++j) {
+        const uint e  = tid + j * WG_SIZE;
+        const uint ik = ik0 + e / BT;
+        const uint t  = t0 + e % BT;
+        if (ik < n_kv && t < n_tokens) {
+            const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+            dst[ik + t * d_nb1 + s * d_nb3] = score[j] + float(mask[mask_offset]);
+        }
+    }
+}

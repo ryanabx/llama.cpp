@@ -15571,6 +15571,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Qwen4 QSA: one token per slice, 8 query heads per K/V head, q8_0 K/V, head size 256
+    // (the Vulkan fa_rows_q8 kernel takes 16 slices and more)
+    for (int64_t n_slices : {1, 16, 100}) {
+        for (int64_t kv : {32, 300, 2304}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 6000, kv, 1, n_slices, GGML_TYPE_Q8_0));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 6000, 2304, 1, n_slices, GGML_TYPE_Q8_0, true));
+    }
+
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
     for (bool kv_rows : {false, true}) {
         for (int64_t nb : {1, 7, 65}) {
@@ -16147,6 +16156,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // ragged tiles of the Vulkan coopmat prefill variant (64 keys x 32 tokens)
+    for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 100, 1, 1, type_K));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 100, 2, 1, type_K));
+    }
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
@@ -16814,6 +16828,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048));
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048, true));
         }
+    }
+    // Qwen4 QSA attention through K/V rows: each token one slice of 2304 rows (512 pools of 4 + tail, padded)
+    for (int64_t n_slices : {1, 8, 16, 32, 64, 1024}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 65536, 2304, 1, n_slices, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 65536, 2304, 1, n_slices, GGML_TYPE_F16));
     }
     // Qwen4 QSA prefill: top 512 pools of 4 cells for each token of a 512-token ubatch, 8K to 256K cells
     for (auto cols : {2048, 8192, 16576, 32768, 65536}) {

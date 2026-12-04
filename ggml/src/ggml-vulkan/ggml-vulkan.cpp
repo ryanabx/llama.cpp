@@ -3894,6 +3894,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
     ggml_vk_create_pipeline(device, device->pipeline_fa_kv_rows_copy, "fa_kv_rows_copy", fa_kv_rows_copy_len, fa_kv_rows_copy_data, "main", 3, 5 * sizeof(uint32_t), {256 * 8, 1, 1}, {}, 1);
+    // fixed subgroup size for the shuffle and head reductions: 16 on Intel (SIMD32 is slower there), else 32
+    {
+        const uint32_t sg = device->vendor_id == VK_VENDOR_ID_INTEL ? 16 : 32;
+        if (device->subgroup_shuffle && device->subgroup_arithmetic && device->subgroup_size_control &&
+            device->subgroup_min_size <= sg && device->subgroup_max_size >= sg && device->fp16) {
+            ggml_vk_create_pipeline(device, device->pipeline_fa_rows_q8, "fa_rows_q8", fa_rows_q8_len, fa_rows_q8_data, "main", 6, 14 * sizeof(uint32_t), {1, 1, 1}, {sg}, 1, false, true, sg);
+        }
+    }
 
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_subgroup_len, quantize_q8_1_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
@@ -4401,7 +4409,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     for (ggml_type k_type : lightning_indexer_k_types) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32_wide[k_type], (name + "_wide").c_str(), lightning_indexer_f32_wide_len, lightning_indexer_f32_wide_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    // prefill on cooperative matrices: 64 keys x 32 tokens per workgroup, f16 tiles, f32 accumulators
+    if (device->coopmat_support && device->coopmat_acc_f32_support && device->coopmat_m > 0 &&
+        64 % device->coopmat_m == 0 && 32 % device->coopmat_n == 0 && 128 % device->coopmat_k == 0 &&
+        getenv("GGML_VK_LI_CM_DISABLE") == nullptr) {
+        const uint32_t sg = device->vendor_id == VK_VENDOR_ID_INTEL ? 16 : device->subgroup_size;
+        for (uint32_t k_f16 : {0u, 1u}) {
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm[k_f16], k_f16 ? "lightning_indexer_cm_f16" : "lightning_indexer_cm_f32",
+                lightning_indexer_cm1_len, lightning_indexer_cm1_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1},
+                {k_f16, device->coopmat_m, device->coopmat_n, device->coopmat_k}, 1, false, true, sg);
+        }
+    }
+#endif
 
     {
         const uint32_t gdn_sizes[] = {16, 32, 64, 128};
@@ -9556,6 +9578,45 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const ggml_tensor * kv_rows = dst->src[5];
     const uint32_t KV = kv_rows ? kv_rows->ne[0] : nek1;
 
+    // one query token per slice, 8 heads per K/V head, q8_0 K/V of head size 256 (the Qwen4 QSA row lists in
+    // prefill): 1024 slices of 2304 rows, 4080 5.37 -> 2.92 ms, B60 25.4 -> 11.4 ms. From 16 slices on; below
+    // that the split kernels spread one slice over more workgroups and win (1 slice: 20 vs 181 us on the 4080).
+    static const bool rows_q8_disable = getenv("GGML_VK_FA_ROWS_Q8_DISABLE") != nullptr;
+    if (!rows_q8_disable && kv_rows && ctx->device->pipeline_fa_rows_q8 && N == 1 &&
+        k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && nek0 == 256 && nev0 == 256 &&
+        neq2 == 8 * nek2 && nek2 == nev2 && nek3 == 1 && nev3 == 1 &&
+        mask && mask->type == GGML_TYPE_F16 && mask->ne[0] == KV && mask->ne[1] == 1 && mask->ne[2] == 1 &&
+        mask->nb[0] == sizeof(ggml_fp16_t) && kv_rows->nb[0] == sizeof(int32_t) &&
+        !sinks && !ggml_flash_attn_ext_has_bias(dst) &&
+        ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
+        nbk1 % 4 == 0 && nbk2 % 4 == 0 && nbv1 % 4 == 0 && nbv2 % 4 == 0 &&
+        ggml_vk_tensor_buffer_offset(ctx, k) % 4 == 0 && ggml_vk_tensor_buffer_offset(ctx, v) % 4 == 0 &&
+        nbq2 % sizeof(float) == 0 && nbq3 % sizeof(float) == 0 && neq1 == 1 && ne2 == 1 &&
+        neq3 >= 16 && neq3 <= ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
+        float scale = 1.0f;
+        memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+        const uint32_t pc[14] = {
+            KV, (uint32_t) nek1,
+            (uint32_t) (nbq2 / sizeof(float)), (uint32_t) (nbq3 / sizeof(float)),
+            (uint32_t) (nbk1 / 4), (uint32_t) (nbk2 / 4), (uint32_t) (nbv1 / 4), (uint32_t) (nbv2 / 4),
+            (uint32_t) (mask->nb[3] / sizeof(ggml_fp16_t)), (uint32_t) mask->ne[3],
+            (uint32_t) (kv_rows->nb[1] / sizeof(int32_t)),
+            (uint32_t) (nb1 / sizeof(float)), (uint32_t) (nb3 / sizeof(float)),
+            0u,
+        };
+        uint32_t pcs[14];
+        memcpy(pcs, pc, sizeof(pc));
+        memcpy(&pcs[13], &scale, sizeof(float));
+        vk_pipeline pipeline = ctx->device->pipeline_fa_rows_q8;
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            { ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, v),
+              ggml_vk_tensor_subbuffer(ctx, mask), ggml_vk_tensor_subbuffer(ctx, kv_rows), ggml_vk_tensor_subbuffer(ctx, dst) },
+            std::array<uint32_t, 14>{pcs[0], pcs[1], pcs[2], pcs[3], pcs[4], pcs[5], pcs[6], pcs[7], pcs[8], pcs[9], pcs[10], pcs[11], pcs[12], pcs[13]},
+            { (uint32_t) nek2, (uint32_t) neq3, 1 });
+        return;
+    }
+
     GGML_ASSERT(ne0 == HSV);
     GGML_ASSERT(ne2 == N);
 
@@ -12257,17 +12318,31 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-
     const uint32_t n_kv      = k->ne[2];
     const uint32_t n_heads   = q->ne[1];
     const uint32_t n_tokens  = q->ne[2];
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
+    // prefill: 32 tokens per workgroup, so each staged key tile serves 4x as many tokens
+    static const uint32_t wide_min = getenv("GGML_VK_LI_WIDE_MIN") ? (uint32_t) atoi(getenv("GGML_VK_LI_WIDE_MIN")) : 64;
+    const bool wide = n_tokens >= wide_min && ctx->device->pipeline_lightning_indexer_f32_wide[k->type] != nullptr;
+    if (wide) {
+        pipeline = ctx->device->pipeline_lightning_indexer_f32_wide[k->type];
+    }
+    uint32_t bt = wide ? 32 : 8;
+    // coopmat: 32 tokens per workgroup as well, head size 128 (checked by supports_op)
+    const bool k_float = k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16;
+    if (n_tokens >= wide_min && k_float && ctx->device->pipeline_lightning_indexer_cm[k->type == GGML_TYPE_F16] != nullptr) {
+        pipeline = ctx->device->pipeline_lightning_indexer_cm[k->type == GGML_TYPE_F16];
+        bt = 32;
+    }
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    // one workgroup per tile of 64 keys and bt tokens, see lightning_indexer.comp
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
+    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, bt);
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
