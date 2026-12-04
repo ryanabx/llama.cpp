@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -821,7 +822,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
 // At decode, QSA attends to the selected cells as K/V rows instead of masking the whole cache, so that
 // attention reads only these cells. Without the rows, a quantized cache is read in full for each token.
-// - up to QSA_ROWS_MAX_TOKENS tokens per ubatch (decode and MTP drafts), each token is one slice
+// - up to QSA_ROWS_MAX_TOKENS tokens per ubatch (decode and MTP drafts), each token is one slice (local: any ubatch, see build_layer_attn)
 // - only when n_kv is at least QSA_ROWS_MIN_RATIO times the padded selection, below that the gain is small
 // - the row lists are padded to QSA_ROWS_PAD, the K/V stride of the flash attention kernels
 // - only for a quantized cache, an f16 cache was not faster with the rows
@@ -1078,7 +1079,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
-    const bool qsa_rows = qsa && cparams.fused_sel_rows && n_tokens <= QSA_ROWS_MAX_TOKENS &&
+    // local: prefill ubatches attend through the rows too, so that attention reads 2304 cells per token instead of
+    // the whole cache (Vulkan, 4080 + B60, pp512: 818 -> 1355 t/s at 16K, 484 -> 975 at 64K, 251 -> 769 at 128K).
+    // LLAMA_QSA_ROWS_MAX_TOKENS sets the token limit (8 restores the decode-only behaviour of #33682)
+    static const int64_t qsa_rows_max_tokens = getenv("LLAMA_QSA_ROWS_MAX_TOKENS") ? atoll(getenv("LLAMA_QSA_ROWS_MAX_TOKENS")) : INT64_MAX;
+    const bool qsa_rows = qsa && cparams.fused_sel_rows && n_tokens <= qsa_rows_max_tokens &&
         (ggml_is_quantized(inp->mctx->type_k()) || ggml_is_quantized(inp->mctx->type_v())) &&
         inp_kpool->n_kv >= QSA_ROWS_MIN_RATIO*GGML_PAD((int64_t) inp_kpool->n_sel, QSA_ROWS_PAD) &&
         (cparams.kv_unified || cparams.n_seq_max == 1);
