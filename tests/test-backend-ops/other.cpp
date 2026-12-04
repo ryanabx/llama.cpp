@@ -5256,6 +5256,16 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048, true));
         }
     }
+    // Qwen4 QSA prefill: top 512 pools of 4 cells for each token of a 512-token ubatch, 8K to 256K cells
+    for (auto cols : {2048, 8192, 16576, 32768, 65536}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 512, 1, 1}, 512));
+    }
+    // tournament vs radix-select crossover in k and rows
+    for (auto k : {64, 128, 256, 512}) {
+        for (auto nrows : {1, 4, 32, 512}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {16576, nrows, 1, 2}, k));
+        }
+    }
     // bitonic vs radix crossover
     for (auto cols : {520, 1000, 2048, 3000, 4096}) {
         for (auto nrows : {2, 16, 32, 48, 64, 128, 256, 512}) {
