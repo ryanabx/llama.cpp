@@ -11591,6 +11591,77 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// GGML_OP_LIGHTNING_INDEXER with a row list: the keys are a column of a cache (raw key | pooled key per cell),
+// key i is cell rows[i, s]
+struct test_lightning_indexer_rows : public test_case {
+    const int64_t nh;
+    const int64_t n_cells;
+    const int64_t kv;   // list length
+    const int64_t nb;
+    const int64_t ns;
+    const ggml_type type_K;
+
+    std::string vars() override {
+        return VARS_TO_STR6(nh, n_cells, kv, nb, ns, type_K);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ((2 * 128 + 2) * nh + 1) * kv * nb * ns;
+    }
+
+    test_lightning_indexer_rows(int64_t nh = 4, int64_t n_cells = 1000, int64_t kv = 250, int64_t nb = 1, int64_t ns = 1, ggml_type type_K = GGML_TYPE_Q8_0)
+        : nh(nh), n_cells(n_cells), kv(kv), nb(nb), ns(ns), type_K(type_K) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, nh, nb, ns);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 256, n_cells);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * k = ggml_view_3d(ctx, cache, 128, 1, n_cells, cache->nb[1], cache->nb[1], ggml_row_size(type_K, 128));
+
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, ns);
+        ggml_set_name(r, "r");
+
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, ns);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_lightning_indexer_rows(ctx, q, k, r, w, m);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x11D3);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src) {
+                continue;
+            }
+            if (strcmp(t->name, "r") == 0) {
+                std::vector<int32_t> rows(kv*ns);
+                std::uniform_int_distribution<int32_t> dis(0, n_cells - 1);
+                for (auto & x : rows) {
+                    x = dis(gen);
+                }
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -16156,6 +16227,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t nb : {1, 3, 70}) {
+            test_cases.emplace_back(new test_lightning_indexer_rows(4, 1000, 250, nb, 1, type_K));
+            test_cases.emplace_back(new test_lightning_indexer_rows(4, 1000, 250, nb, 2, type_K));
+        }
+    }
     // ragged tiles of the Vulkan coopmat prefill variant (64 keys x 32 tokens)
     for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16}) {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 100, 1, 1, type_K));
@@ -16950,6 +17027,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   1, 1, 3, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, true));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 512, 1, 3, false, 4, false));
+
+    // lightning_indexer through a row list (Qwen4 QSA decode: 65536 pools of a 262144-cell q8_0 cache)
+    for (int nb : { 1, 3 }) {
+        test_cases.emplace_back(new test_lightning_indexer_rows(4, 262144, 65536, nb, 1, GGML_TYPE_Q8_0));
+    }
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 65536, 1, 1, 1, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 65536, 3, 1, 1, GGML_TYPE_F32));
 
     // lightning_indexer
     for (int kv : { 256, 4096, 65536 }) {

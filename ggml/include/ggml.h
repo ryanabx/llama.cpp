@@ -2528,6 +2528,19 @@ extern "C" {
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 
+    // same as ggml_lightning_indexer, but key i is row rows[i, s] of k (local: Qwen4 QSA decode reads the pooled
+    // keys from the cache in place instead of gathering them first)
+    // k:    [n_embd, 1, n_cells, 1], shared by the streams
+    // rows: [n_kv, n_stream] I32
+    // mask: [n_kv, n_tokens, 1, n_mask]
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * rows,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.

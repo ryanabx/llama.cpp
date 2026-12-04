@@ -1,0 +1,180 @@
+#version 450
+
+// Lightning indexer for decode (up to 4 tokens, 4 heads, head size 128), K in q8_0 or f32:
+// dst[k, t] = sum_h w[h, t] * relu(q[t, h] . key[k]) + mask[k, t]
+// 8 lanes share a key, 16 dimensions each, read straight from global memory as 32-bit words; a shuffle
+// transpose-reduce over the 8 lanes gives lane e the dot of (token pair e/4, head e%4). No shared K tile and
+// no barriers in the key loop, so the kernel streams the keys (the scalar shader stages 64 keys x 8 tokens).
+// With USE_ROWS, key i is row rows[i, s] of the K buffer, at byte offset k_off (the pooled column of the cache).
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define D        128
+#define NH       4
+#define NT_MAX   4
+#define WG       256
+#define KPP      (WG / 8)     // keys per pass
+#define PASSES   4
+#define KPW      (KPP * PASSES)
+
+layout(constant_id = 0) const uint K_Q8 = 1;   // 1: q8_0, 0: f32
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 1) readonly buffer KBuf { uint k32[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { uint mask32[]; };   // f16 pairs
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+#ifdef USE_ROWS
+layout(binding = 5) readonly buffer RBuf { int rows[]; };
+#endif
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;   // bytes
+    uint k_nb3;   // bytes
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+    uint r_nb1;
+    uint k_off;
+};
+
+shared vec4  q_sh[NT_MAX][NH][D / 4 + 1];
+shared float w_sh[NT_MAX][NH];
+
+vec4 i8x4(const uint w) {
+    const int x = int(w);
+    return vec4(bitfieldExtract(x, 0, 8), bitfieldExtract(x, 8, 8), bitfieldExtract(x, 16, 8), bitfieldExtract(x, 24, 8));
+}
+
+float mask_at(const uint e) {
+    const uint w = mask32[e / 2];
+    return (e & 1) != 0 ? unpackHalf2x16(w).y : unpackHalf2x16(w).x;
+}
+
+// lane e (0..7) of the 8 lanes of a key gets the sum over the lanes of v[e]
+float reduce8(const float v[8], const uint e) {
+    const bool b4 = (e & 4) != 0;
+    float r4[4];
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const float send = b4 ? v[i] : v[i + 4];
+        const float keep = b4 ? v[i + 4] : v[i];
+        r4[i] = keep + subgroupShuffleXor(send, 4);
+    }
+    const bool b2 = (e & 2) != 0;
+    float r2[2];
+    [[unroll]] for (uint i = 0; i < 2; ++i) {
+        const float send = b2 ? r4[i] : r4[i + 2];
+        const float keep = b2 ? r4[i + 2] : r4[i];
+        r2[i] = keep + subgroupShuffleXor(send, 2);
+    }
+    const bool b1 = (e & 1) != 0;
+    const float send = b1 ? r2[0] : r2[1];
+    const float keep = b1 ? r2[1] : r2[0];
+    return keep + subgroupShuffleXor(send, 1);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint s   = gl_WorkGroupID.z;
+    const uint nt  = min(n_tokens, NT_MAX);
+
+    for (uint i = tid; i < NT_MAX * NH * D / 4; i += WG) {
+        const uint t  = i / (NH * D / 4);
+        const uint h  = (i / (D / 4)) % NH;
+        const uint c4 = i % (D / 4);
+        vec4 v = vec4(0.0);
+        if (t < nt) {
+            const uint qo = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4;
+            v = vec4(q[qo], q[qo + 1], q[qo + 2], q[qo + 3]);
+        }
+        q_sh[t][h][c4] = v;
+    }
+    if (tid < NT_MAX * NH) {
+        const uint t = tid / NH;
+        const uint h = tid % NH;
+        w_sh[t][h] = t < nt ? weights[h + t * w_nb1 + s * w_nb3] : 0.0;
+    }
+    barrier();
+
+    const uint part = tid % 8;           // 16 dimensions: [16*part, 16*part + 16)
+    const uint kl   = tid / 8;
+
+    [[unroll]] for (uint pass = 0; pass < PASSES; ++pass) {
+        const uint ik = gl_WorkGroupID.x * KPW + pass * KPP + kl;
+        const bool live = ik < n_kv;
+
+        // this lane's 16 dimensions of the key as 4 vec4
+        vec4 kv[4];
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            kv[j] = vec4(0.0);
+        }
+        if (live) {
+#ifdef USE_ROWS
+            const uint kb = k_off + uint(rows[ik + s * r_nb1]) * k_nb2;
+#else
+            const uint kb = ik * k_nb2 + s * k_nb3;
+#endif
+            if (K_Q8 != 0) {
+                // block part/2 at byte 34*b, quants of this half at byte 34*b + 2 + 16*(part%2)
+                const uint b    = part / 2;
+                const uint sb   = kb + 34 * b;
+                const uint qb   = sb + 2 + 16 * (part % 2);
+                const uint ws   = k32[sb / 4];
+                const float d   = (sb % 4) != 0 ? unpackHalf2x16(ws).y : unpackHalf2x16(ws).x;
+                const uint qw0  = qb / 4;
+                const bool odd  = (qb % 4) != 0;
+                uint w[5];
+                [[unroll]] for (uint j = 0; j < 5; ++j) {
+                    w[j] = (j < 4 || odd) ? k32[qw0 + j] : 0u;
+                }
+                [[unroll]] for (uint j = 0; j < 4; ++j) {
+                    const uint qw = odd ? (w[j] >> 16) | (w[j + 1] << 16) : w[j];
+                    kv[j] = i8x4(qw) * d;
+                }
+            } else {
+                const uint e = kb / 4 + 16 * part;
+                [[unroll]] for (uint j = 0; j < 4; ++j) {
+                    kv[j] = vec4(uintBitsToFloat(k32[e + 4 * j]), uintBitsToFloat(k32[e + 4 * j + 1]),
+                                 uintBitsToFloat(k32[e + 4 * j + 2]), uintBitsToFloat(k32[e + 4 * j + 3]));
+                }
+            }
+        }
+
+        // two tokens at a time: 8 values (token pair x 4 heads) per lane
+        for (uint t0 = 0; t0 < nt; t0 += 2) {
+            float v[8];
+            [[unroll]] for (uint tt = 0; tt < 2; ++tt) {
+                [[unroll]] for (uint h = 0; h < NH; ++h) {
+                    float acc = 0.0;
+                    [[unroll]] for (uint j = 0; j < 4; ++j) {
+                        acc += dot(kv[j], q_sh[min(t0 + tt, NT_MAX - 1)][h][part * 4 + j]);
+                    }
+                    v[tt * 4 + h] = acc;
+                }
+            }
+            // lane e: the dot of token t0 + e/4, head e%4
+            const float dqk = reduce8(v, part);
+            const uint  t   = t0 + part / 4;
+            float sc = max(dqk, 0.0) * w_sh[min(t, NT_MAX - 1)][part % 4];
+            sc += subgroupShuffleXor(sc, 1);
+            sc += subgroupShuffleXor(sc, 2);
+            if ((part % 4) == 0 && live && t < nt) {
+                dst[ik + t * d_nb1 + s * d_nb3] = sc + mask_at(ik + t * m_nb1 + (s % n_masks) * m_nb3);
+            }
+        }
+    }
+}

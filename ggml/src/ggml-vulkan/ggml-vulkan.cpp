@@ -4410,6 +4410,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32_wide[k_type], (name + "_wide").c_str(), lightning_indexer_f32_wide_len, lightning_indexer_f32_wide_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_rows_f32[k_type], (name + "_rows").c_str(), lightning_indexer_rows_f32_len, lightning_indexer_rows_f32_data, "main", 6, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+    }
+    // decode: 8 lanes per key, no shared K tile; fixed subgroup size for the shuffles. Intel only: 65536 q8_0 keys
+    // through a row list, 1 token: B60 254 -> 86 us; on the RTX 4080 the tiled shader is faster (38 vs 49 us)
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_shuffle && device->subgroup_size_control &&
+        getenv("GGML_VK_LI_DEC_DISABLE") == nullptr) {
+        const uint32_t sg = device->vendor_id == VK_VENDOR_ID_INTEL ? 16 : 32;
+        if (device->subgroup_min_size <= sg && device->subgroup_max_size >= sg) {
+            for (uint32_t q8 : {0u, 1u}) {
+                ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_dec[0][q8], q8 ? "lightning_indexer_dec_q8_0" : "lightning_indexer_dec_f32",
+                    lightning_indexer_dec_len, lightning_indexer_dec_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {q8}, 1, false, true, sg);
+                ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_dec[1][q8], q8 ? "lightning_indexer_dec_rows_q8_0" : "lightning_indexer_dec_rows_f32",
+                    lightning_indexer_dec_rows_len, lightning_indexer_dec_rows_data, "main", 6, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {q8}, 1, false, true, sg);
+            }
+        }
     }
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     // prefill on cooperative matrices: 64 keys x 32 tokens per workgroup, f16 tiles, f32 accumulators
@@ -12315,10 +12330,12 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const ggml_tensor * w = dst->src[2];
     const ggml_tensor * m = dst->src[3];
 
-    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
+    const ggml_tensor * rows = dst->src[4];
+
+    vk_pipeline pipeline = rows ? ctx->device->pipeline_lightning_indexer_rows_f32[k->type] : ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
-    const uint32_t n_kv      = k->ne[2];
+    const uint32_t n_kv      = rows ? rows->ne[0] : k->ne[2];
     const uint32_t n_heads   = q->ne[1];
     const uint32_t n_tokens  = q->ne[2];
     const uint32_t n_streams = q->ne[3];
@@ -12326,23 +12343,30 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
 
     // prefill: 32 tokens per workgroup, so each staged key tile serves 4x as many tokens
     static const uint32_t wide_min = getenv("GGML_VK_LI_WIDE_MIN") ? (uint32_t) atoi(getenv("GGML_VK_LI_WIDE_MIN")) : 64;
-    const bool wide = n_tokens >= wide_min && ctx->device->pipeline_lightning_indexer_f32_wide[k->type] != nullptr;
+    const bool wide = !rows && n_tokens >= wide_min && ctx->device->pipeline_lightning_indexer_f32_wide[k->type] != nullptr;
     if (wide) {
         pipeline = ctx->device->pipeline_lightning_indexer_f32_wide[k->type];
     }
     uint32_t bt = wide ? 32 : 8;
     // coopmat: 32 tokens per workgroup as well, head size 128 (checked by supports_op)
     const bool k_float = k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16;
-    if (n_tokens >= wide_min && k_float && ctx->device->pipeline_lightning_indexer_cm[k->type == GGML_TYPE_F16] != nullptr) {
+    if (!rows && n_tokens >= wide_min && k_float && ctx->device->pipeline_lightning_indexer_cm[k->type == GGML_TYPE_F16] != nullptr) {
         pipeline = ctx->device->pipeline_lightning_indexer_cm[k->type == GGML_TYPE_F16];
         bt = 32;
+    }
+    // decode: 128 keys per workgroup, all tokens (at most 4) at once
+    bool dec = false;
+    if (n_tokens <= 4 && n_heads == 4 && (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_F32) &&
+        ctx->device->pipeline_lightning_indexer_dec[rows != nullptr][k->type == GGML_TYPE_Q8_0] != nullptr) {
+        pipeline = ctx->device->pipeline_lightning_indexer_dec[rows != nullptr][k->type == GGML_TYPE_Q8_0];
+        dec = true;
     }
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
-    // one workgroup per tile of 64 keys and bt tokens, see lightning_indexer.comp
-    const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, bt);
+    // one workgroup per tile of 64 keys and bt tokens, see lightning_indexer.comp (decode: 128 keys, all tokens)
+    const uint32_t n_tiles_kv = dec ? CEIL_DIV(n_kv, 128) : CEIL_DIV(n_kv, 64);
+    const uint32_t n_tiles_t  = dec ? 1 : CEIL_DIV(n_tokens, bt);
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
@@ -12365,7 +12389,17 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         w_nb1, w_nb3,
         m_nb1, m_nb3,
         d_nb1, d_nb3,
+        rows ? (uint32_t) (rows->nb[1] / sizeof(int32_t)) : 0u,
+        rows ? (uint32_t) k->view_offs : 0u,
     };
+
+    if (rows) {
+        // the keys are a view at an unaligned offset into the cache rows: bind the cache, pass the offset
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k->view_src), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, rows)},
+            pc, {n_tiles_kv, n_tiles_t, n_streams});
+        return;
+    }
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
@@ -18571,9 +18605,26 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
 
+                // rows variant: K is bound from its view source with the view offset as a push constant, so
+                // the offset and the row stride must be whole blocks; the row list is a contiguous I32 per stream
+                const ggml_tensor * rows = op->src[4];
+                if (rows) {
+                    const size_t kb = ggml_type_size(k->type);
+                    if (rows->type != GGML_TYPE_I32 || rows->nb[0] != sizeof(int32_t) || k->ne[3] != 1 ||
+                        k->nb[0] != kb || k->view_src == nullptr || k->view_offs % kb != 0 || k->nb[2] % kb != 0 ||
+                        k->view_offs > UINT32_MAX || k->nb[2] > UINT32_MAX ||
+                        (vk_tensor_offset(k->view_src) + k->view_src->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0 ||
+                        (vk_tensor_offset(rows) + rows->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+                        return false;
+                    }
+                }
+
                 // the shader indexes the buffers by element stride, and is dispatched
                 // without allow_misalign
                 for (const ggml_tensor * t : {q, k, w, m, op}) {
+                    if (rows && t == k) {
+                        continue;
+                    }
                     if (t->nb[0] != ggml_type_size(t->type) ||
                         (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
                         return false;

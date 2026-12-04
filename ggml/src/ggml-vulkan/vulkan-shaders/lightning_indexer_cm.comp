@@ -49,6 +49,8 @@ layout(push_constant) uniform PushConstants {
     uint m_nb3;
     uint d_nb1;
     uint d_nb3;
+    uint r_nb1;
+    uint k_off;
 };
 
 shared f16vec4 k_sh[BK * KPAD4];

@@ -1073,6 +1073,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
     vk_pipeline pipeline_lightning_indexer_f32_wide[GGML_TYPE_COUNT]; // more tokens per workgroup, for prefill
     vk_pipeline pipeline_lightning_indexer_cm[2]; // coopmat prefill, K f32 / f16
+    vk_pipeline pipeline_lightning_indexer_rows_f32[GGML_TYPE_COUNT]; // keys read through a row list
+    vk_pipeline pipeline_lightning_indexer_dec[2][2]; // decode, [rows][K q8_0]: <= 4 tokens, 4 heads
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2];
     vk_pipeline pipeline_gated_delta_net_cm[2];
