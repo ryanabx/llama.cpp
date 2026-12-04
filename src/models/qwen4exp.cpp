@@ -1084,11 +1084,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
-    cb(pooled, "indexer_k", il);
 
-    return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, sel_rows, il);
+    // local: for small ubatches (decode, MTP) the indexer reads the pooled keys from the cache through the pool
+    // list instead of gathering them first (an f32 copy of all n_pool keys per layer and token step)
+    const bool li_rows = cparams.fused_li_rows && n_tokens < 64;
+    ggml_tensor * pooled = nullptr;
+    if (!li_rows) {
+        pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+        cb(pooled, "indexer_k", il);
+    }
+
+    return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, sel_rows, il, li_rows ? kpool_cache.pooled_cells() : nullptr);
 }
 
 // same as build_qsa_sel, without memory: the ubatch holds the whole sequence
@@ -1134,11 +1141,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         ggml_tensor *           cur,
         ggml_tensor *           inp_pos,
         ggml_tensor **          sel_rows,
-        int                     il) {
+        int                     il,
+        ggml_tensor *           pooled_cells) {
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t kpool   = inp_kpool->kpool;
-    const int64_t n_pool  = pooled->ne[2];
+    const int64_t n_pool  = pooled ? pooled->ne[2] : inp_kpool->pool_cells->ne[0];
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
@@ -1149,7 +1157,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    ggml_tensor * score = nullptr; // [n_pool, n_tokens]
+    if (pooled_cells) {
+        score = ggml_lightning_indexer_rows(ctx0, q, pooled_cells, inp_kpool->pool_cells, weights, inp_kpool->pool_mask);
+        res->add_fused_node({LLM_FUSED_OP_LI_ROWS, score, il});
+    } else {
+        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask);
+    }
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
