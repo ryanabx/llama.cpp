@@ -5279,6 +5279,16 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {16576, nrows, 1, 2}, k));
         }
     }
+    // qwen4exp pooled indexer: k = min(n_pool, 512) of n_pool = n_kv/4 pooled keys, one row per token
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {   192,   1, 1, 1},  192)); // short context: every pool
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {  1088,   1, 1, 1},  512)); // 4k context
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {  8256,   1, 1, 1},  512)); // 32k decode
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 32832,   1, 1, 1},  512)); // 128k decode
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {131136,   1, 1, 1},  512)); // 512k decode
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 32832,   8, 1, 1},  512)); // 128k, 8-token batch
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {  8384, 512, 1, 1},  512)); // 32k prefill
+    // large k with a row of just over 4096 values
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {  4160,   1, 1, 1}, 1000));
     // bitonic vs radix crossover
     for (auto cols : {520, 1000, 2048, 3000, 4096}) {
         for (auto nrows : {2, 16, 32, 48, 64, 128, 256, 512}) {
