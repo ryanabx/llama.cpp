@@ -900,6 +900,12 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
+        // local: when the per-token rows path (fused_sel_rows) is available it is preferred over the grouped lists,
+        // which on Vulkan (#34421) are 13-35 % slower in prefill on the 4080 + B60. LLAMA_QSA_GROUPED_ROWS=1 picks them
+        static const bool grouped = getenv("LLAMA_QSA_GROUPED_ROWS") != nullptr;
+        if (cparams.fused_sel_rows && !grouped) {
+            return 0;
+        }
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
     }
 
@@ -1396,7 +1402,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
-    // a backend without ggml_internal_top_k_rows (Vulkan) keeps n_group == 0: then the local per-token lists
+    // n_group == 0: no ggml_internal_top_k_rows, or the local per-token lists are preferred (see sel_group)
     // local: prefill ubatches attend through the rows too, so that attention reads 2304 cells per token instead of
     // the whole cache (Vulkan, 4080 + B60, pp512: 818 -> 1355 t/s at 16K, 484 -> 975 at 64K, 251 -> 769 at 128K).
     // LLAMA_QSA_ROWS_MAX_TOKENS sets the token limit (8 restores the decode-only behaviour of #33682)
